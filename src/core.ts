@@ -79,6 +79,10 @@ export interface Quota {
   m2p?: number
   /** Phones → machine bytes (messages, taps, uploads). */
   p2m?: number
+  /** Machine → relay messages today = Durable Object requests the Mac caused. */
+  m2pMsgs?: number
+  /** Phone → relay messages today = Durable Object requests the phones caused. */
+  p2mMsgs?: number
 }
 
 export const CLOSE = {
@@ -140,7 +144,7 @@ export class Room {
    * back in before midnight UTC.
    */
   clearQuota(): void {
-    this.quota = { day: utcDay(this.hooks.now()), bytes: 0, m2p: 0, p2m: 0 }
+    this.quota = { day: utcDay(this.hooks.now()), bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0 }
     this.savedMb = 0
   }
 
@@ -391,6 +395,13 @@ export class Room {
     // Split by direction, so "how did we burn 50MB overnight?" has an answer:
     // a fat m2p day is mirrors/transcripts going OUT, a fat p2m day is coming IN.
     this.quota[dir] = (this.quota[dir] ?? 0) + bytes
+    // Count MESSAGES too, not just bytes: every incoming WebSocket message is a
+    // Durable Object request, and that free-tier ceiling (100k/day) is what
+    // actually bites first. m2pMsgs = frames the Mac sent (replies, mirror
+    // frames); p2mMsgs = what phones sent (polls, taps, messages). This is the
+    // number to watch for "how much DO are we using", split by side.
+    const mk = dir === 'm2p' ? 'm2pMsgs' : 'p2mMsgs'
+    this.quota[mk] = (this.quota[mk] ?? 0) + 1
     const mb = Math.floor(this.quota.bytes / 1_000_000)
     if (mb > this.savedMb) {
       this.savedMb = mb
@@ -404,7 +415,7 @@ export class Room {
   private overDailyBudget(bytes: number): boolean {
     const day = utcDay(this.hooks.now())
     if (this.quota.day !== day) {
-      this.quota = { day, bytes: 0 }
+      this.quota = { day, bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0 }
       this.savedMb = 0
     }
     return this.quota.bytes + bytes > LIMITS.bytesPerDay
