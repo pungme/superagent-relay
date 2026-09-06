@@ -60,13 +60,12 @@ export const LIMITS = {
   clientStaleMs: 100_000,
   bytesPerSecond: 2_000_000, // per machine, both directions
   /**
-   * Per machine per UTC day. Raised to 10 GB as a stopgap at the user's request
-   * while the mirror's cost is brought down (background-pause on the phone, and
-   * frames shrunk on the Mac before sending). Normal use is tens of MB; the
-   * ceiling only exists to stop a runaway, not to bill. Bring it back down to a
-   * sane value once the shrunk-frame Mac build and fixed phone build are live.
+   * Per machine per UTC day. Our own byte guardrail — NOT the limit that bites
+   * first. The free tier's Durable Object *request* cap (100k/day, one per
+   * incoming WebSocket message) is hit long before this; this only stops a
+   * genuinely huge data runaway. Normal use is tens of MB.
    */
-  bytesPerDay: 10_000_000_000,
+  bytesPerDay: 500_000_000,
   authTimeoutMs: 10_000
 }
 
