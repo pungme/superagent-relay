@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import { Room, route, machineIdToKey, isAllowed, CLOSE, type Socket, type RoomHooks, type Quota, type Entitlement } from './core'
-import { parseEntitlement } from './core'
+import { parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, LIMITS, type GateState } from './core'
 import { makePusherWith, readPushConfig } from './push'
 
 /**
@@ -10,6 +10,10 @@ import { makePusherWith, readPushConfig } from './push'
 
 export interface Env {
   ROOMS: DurableObjectNamespace<MachineRoom>
+  /** Per-address admission (see AddressGate). Optional so an older deployment keeps working. */
+  GATES?: DurableObjectNamespace<AddressGate>
+  /** Different machine ids one address may connect as a machine per UTC day (default LIMITS.machinesPerAddressPerDay). */
+  RELAY_MACHINES_PER_ADDRESS?: string
   APNS_KEY?: string
   APNS_KEY_ID?: string
   APNS_TEAM_ID?: string
@@ -36,7 +40,8 @@ export default {
     if (url.pathname.startsWith('/admin/quota/')) {
       const token = request.headers.get('x-admin-token') ?? ''
       const want = env.RELAY_ADMIN_TOKEN ?? ''
-      if (!want || token !== want) return new Response('unauthorized', { status: 401 })
+      if (!want || !safeEqual(token, want)) return new Response('unauthorized', { status: 401 })
+      if (request.method !== 'POST') return new Response('POST only', { status: 405 })
       const machineId = url.pathname.slice('/admin/quota/'.length)
       if (!/^[0-9a-f]{64}$/.test(machineId)) return new Response('bad machine id', { status: 400 })
       const room = env.ROOMS.get(env.ROOMS.idFromName(machineId))
@@ -45,7 +50,7 @@ export default {
     if (url.pathname.startsWith('/admin/entitlement/')) {
       const token = request.headers.get('x-admin-token') ?? ''
       const want = env.RELAY_ADMIN_TOKEN ?? ''
-      if (!want || token !== want) return new Response('unauthorized', { status: 401 })
+      if (!want || !safeEqual(token, want)) return new Response('unauthorized', { status: 401 })
       if (request.method !== 'POST') return new Response('POST only', { status: 405 })
       const machineId = url.pathname.slice('/admin/entitlement/'.length)
       if (!/^[0-9a-f]{64}$/.test(machineId)) return new Response('bad machine id', { status: 400 })
@@ -60,6 +65,16 @@ export default {
     }
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('expected websocket', { status: 426 })
+    }
+    // Admission by address BEFORE a room exists: minting machine ids must not mint budgets.
+    if (env.GATES) {
+      const ip = addressKey(request.headers.get('CF-Connecting-IP'))
+      const q = new URLSearchParams({ role: target.role, m: target.machineId, max: env.RELAY_MACHINES_PER_ADDRESS ?? '' })
+      const gate = env.GATES.get(env.GATES.idFromName(ip))
+      const verdict = (await (await gate.fetch(`https://gate.internal/admit?${q}`)).text()) as string
+      if (verdict !== 'ok') {
+        return new Response(`refused: ${verdict}`, { status: 429, headers: { 'retry-after': '3600' } })
+      }
     }
     const id = env.ROOMS.idFromName(target.machineId)
     return env.ROOMS.get(id).fetch(request)
@@ -186,18 +201,20 @@ export class MachineRoom extends DurableObject<Env> {
     if (!room) return
     await this.hydrate(room)
     const text = typeof message === 'string' ? message : new TextDecoder().decode(message)
+    // What was really sent, not what the decoded string happens to measure.
+    const wireBytes = typeof message === 'string' ? byteLength(message) : message.byteLength
     if (!att) return
     if (att.role === 'machine') {
       const sock = wrap(ws)
       // The attachment, not object identity, says who the machine is: after a
       // wake the runtime may hand us a different JS object for the same socket.
       if (att.authed && !room.isMachine(sock)) room.adoptMachine(sock)
-      await room.machineFrame(sock, text)
+      await room.machineFrame(sock, text, wireBytes)
       // Remember a successful auth on the socket itself, for the next wake.
       if (!att.authed && room.isMachine(sock)) {
         ws.serializeAttachment({ role: 'machine', authed: true } satisfies Attachment)
       }
-    } else if (att.clientId) room.clientFrame(att.clientId, text)
+    } else if (att.clientId) room.clientFrame(att.clientId, text, wireBytes)
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
@@ -216,6 +233,22 @@ export class MachineRoom extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     this.ensureRoom()?.expirePendingAuth()
+  }
+}
+
+/**
+ * One object per address (IPv6 by /64). Remembers which machine ids connected from
+ * it today and how fast it connects; the worker asks before it wakes any room.
+ */
+export class AddressGate extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const q = new URL(request.url).searchParams
+    const role = q.get('role') === 'machine' ? 'machine' : 'client'
+    const max = Number(q.get('max'))
+    const prev = (await this.ctx.storage.get<GateState>('gate')) ?? null
+    const { state, verdict } = gateAdmit(prev, role, q.get('m') ?? '', Date.now(), Number.isFinite(max) && max > 0 ? max : LIMITS.machinesPerAddressPerDay)
+    await this.ctx.storage.put('gate', state)
+    return new Response(verdict)
   }
 }
 

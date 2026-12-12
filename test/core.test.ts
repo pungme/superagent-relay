@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { generateKeyPairSync, sign, createPublicKey, verify as edVerify, randomBytes } from 'node:crypto'
-import { parseEntitlement, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
+import { parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
 
 class FakeSocket implements Socket {
   sent: string[] = []
@@ -383,5 +383,138 @@ describe('Plus entitlement', () => {
     for (const bad of ['', 'nope', '{}', '{"tier":"plus"}', '{"tier":"plus","until":"1","source":"apple"}',
       '{"tier":"plus","until":1,"source":"me"}', '{"tier":"gold","until":1,"source":"apple"}', '{"tier":"plus","until":-1,"source":"apple"}'])
       expect(parseEntitlement(bad)).toBe('bad')
+  })
+})
+
+describe('abuse limits', () => {
+  it('counts real UTF-8 bytes, not UTF-16 units, so a patched client cannot under-report', async () => {
+    expect(byteLength('日本語')).toBe(9)
+    expect(byteLength('😀')).toBe(4)
+    const { room, mac } = await authedRoom()
+    const phone = new FakeSocket()
+    const id = room.clientConnected(phone)!
+    const before = room.usage.bytes
+    room.clientFrame(id, '日'.repeat(1000))
+    expect(room.usage.bytes - before).toBe(3000)
+    await room.machineFrame(mac, JSON.stringify({ t: 'ping' }), 5000) // a binary frame's own size wins
+    expect(room.usage.bytes - before).toBe(8000)
+  })
+
+  it('enforces the frame cap on bytes, not characters', async () => {
+    const { room, mac } = await authedRoom()
+    const phone = new FakeSocket()
+    const id = room.clientConnected(phone)!
+    room.clientFrame(id, '日'.repeat(Math.floor(LIMITS.maxFrameBytes / 3) + 1))
+    expect(phone.closed?.code).toBe(CLOSE.protocol)
+    expect(mac.last()).toEqual({ t: 'close', c: id })
+  })
+
+  it('a stranger holding only the public machine id cannot spend the Mac\'s budget or evict its challenge', async () => {
+    const room = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    const mac = new FakeSocket()
+    room.machineConnected(mac)
+    const stranger = new FakeSocket()
+    room.machineConnected(stranger) // used to overwrite the Mac's pending challenge
+    await room.machineFrame(stranger, 'x'.repeat(5000)) // oversize pre-auth frame
+    expect(stranger.closed?.code).toBe(CLOSE.protocol)
+    const junk = new FakeSocket()
+    room.machineConnected(junk)
+    await room.machineFrame(junk, 'junk')
+    expect(junk.closed?.code).toBe(CLOSE.unauthorized)
+    expect(room.usage.bytes).toBe(0) // nothing charged to the machine
+    const nonce = unb64((JSON.parse(mac.sent[0]) as { nonce: string }).nonce)
+    const sig = sign(null, Buffer.from(nonce), privateKey)
+    await room.machineFrame(mac, JSON.stringify({ t: 'auth', sig: b64(new Uint8Array(sig)) }))
+    expect(room.hasMachine).toBe(true)
+  })
+
+  it('caps sockets waiting for a challenge', () => {
+    const room = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    const socks = Array.from({ length: LIMITS.maxPendingAuth + 1 }, () => new FakeSocket())
+    for (const s of socks) room.machineConnected(s)
+    expect(socks[0].closed?.code).toBe(CLOSE.tooMany)
+    expect(socks[1].closed).toBeNull()
+  })
+
+  it('limits frames per second and per day (each is a billed request)', async () => {
+    const { room } = await authedRoom()
+    const phone = new FakeSocket()
+    const id = room.clientConnected(phone)!
+    for (let i = 0; i < LIMITS.messageBurst + 50; i++) room.clientFrame(id, 'a')
+    expect(room.usage.p2mMsgs).toBe(LIMITS.messageBurst)
+    now += 1000
+    room.clientFrame(id, 'a')
+    expect(room.usage.p2mMsgs).toBe(LIMITS.messageBurst + 1)
+    // Daily: a free machine is cut off at the message budget even with few bytes.
+    const r = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    const m = new FakeSocket()
+    r.restoreQuota({ day: utcDay(now), bytes: 10, m2pMsgs: 0, p2mMsgs: LIMITS.messagesPerDay })
+    r.adoptMachine(m)
+    r.adoptClient('c1', new FakeSocket())
+    r.clientFrame('c1', 'a')
+    expect(m.closed?.code).toBe(CLOSE.quota)
+  })
+
+  it('Plus raises the message budget too, and only via the server-side entitlement', () => {
+    const r = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    expect(r.tier).toBe('free')
+    r.setEntitlement({ tier: 'plus', until: now + 1e9, source: 'manual' })
+    expect(r.dailyLimit).toBe(LIMITS.bytesPerDayPlus)
+    // No client frame can set a tier: hello/usage/tier fields from a phone are just payload.
+    const m = new FakeSocket()
+    const r2 = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    r2.adoptMachine(m)
+    r2.adoptClient('c1', new FakeSocket())
+    r2.clientFrame('c1', JSON.stringify({ t: 'hello', tier: 'plus', limit: 1e12 }))
+    expect(r2.tier).toBe('free')
+    expect(r2.dailyLimit).toBe(LIMITS.bytesPerDay)
+  })
+})
+
+describe('address gate', () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => i.toString(16).padStart(64, '0'))
+  it('lets one address run a few machines a day, not unlimited', () => {
+    let st = null as ReturnType<typeof gateAdmit>['state'] | null
+    const verdicts: string[] = []
+    for (const id of ids(LIMITS.machinesPerAddressPerDay + 2)) {
+      const r = gateAdmit(st, 'machine', id, now)
+      st = r.state
+      verdicts.push(r.verdict)
+    }
+    expect(verdicts.filter((v) => v === 'ok')).toHaveLength(LIMITS.machinesPerAddressPerDay)
+    expect(verdicts.at(-1)).toBe('too-many-machines')
+    // A machine already seen today always gets back in (reconnects, a second phone).
+    expect(gateAdmit(st, 'machine', ids(1)[0], now).verdict).toBe('ok')
+    // Tomorrow the count starts over; the override raises it for an office.
+    expect(gateAdmit(st, 'machine', ids(9)[8], now + 86_400_000).verdict).toBe('ok')
+    expect(gateAdmit(null, 'machine', ids(9)[8], now, 50).verdict).toBe('ok')
+  })
+  it('bounds phones touching many rooms, and connection floods', () => {
+    let st = null as ReturnType<typeof gateAdmit>['state'] | null
+    let last = ''
+    for (const id of ids(LIMITS.clientRoomsPerAddressPerDay + 1)) {
+      const r = gateAdmit(st, 'client', id, now)
+      st = r.state
+      last = r.verdict
+    }
+    expect(last).toBe('too-many-rooms')
+    let flood = null as ReturnType<typeof gateAdmit>['state'] | null
+    let v = ''
+    for (let i = 0; i <= LIMITS.connectsPerAddressPerMinute; i++) {
+      const r = gateAdmit(flood, 'machine', ids(1)[0], now)
+      flood = r.state
+      v = r.verdict
+    }
+    expect(v).toBe('too-fast')
+  })
+  it('buckets IPv6 by /64 and compares secrets in constant time', () => {
+    expect(addressKey('203.0.113.7')).toBe('203.0.113.7')
+    expect(addressKey('2001:db8:1:2:aaaa:bbbb:cccc:dddd')).toBe(addressKey('2001:db8:1:2::1'))
+    expect(addressKey('2001:db8:1:3::1')).not.toBe(addressKey('2001:db8:1:2::1'))
+    expect(addressKey('::ffff:203.0.113.7')).toBe('203.0.113.7')
+    expect(addressKey(null)).toBe('unknown')
+    expect(safeEqual('abc', 'abc')).toBe(true)
+    expect(safeEqual('abc', 'abd')).toBe(false)
+    expect(safeEqual('abc', 'abcd')).toBe(false)
   })
 })

@@ -70,7 +70,28 @@ export const LIMITS = {
   bytesPerDay: 500_000_000,
   /** The same guardrail for a machine with a paid entitlement ("Plus"). */
   bytesPerDayPlus: 5_000_000_000,
-  authTimeoutMs: 10_000
+  authTimeoutMs: 10_000,
+  /** The only thing a not-yet-authenticated socket may send is the signature: ~100 bytes. */
+  maxPreAuthBytes: 2048,
+  /** Sockets that may be waiting on their challenge at once (a stranger must not be able to evict the real Mac). */
+  maxPendingAuth: 8,
+  /** Frames per second per machine, both directions. Every frame is a billed Durable Object request. */
+  messagesPerSecond: 100,
+  messageBurst: 200,
+  /** Frames per machine per UTC day: the request-count twin of the byte budget. */
+  messagesPerDay: 300_000,
+  messagesPerDayPlus: 3_000_000,
+  /**
+   * Per address (IPv6 as its /64) and UTC day: how many DIFFERENT machine ids may
+   * connect as a machine. A machine id is a free Ed25519 key, so without this one
+   * script mints unlimited fresh 500 MB budgets. Enforced by the worker's
+   * AddressGate (env RELAY_MACHINES_PER_ADDRESS overrides).
+   */
+  machinesPerAddressPerDay: 5,
+  /** Different machine ids one address may attach to as a phone per day (stops room-creation spam). */
+  clientRoomsPerAddressPerDay: 20,
+  /** Connection attempts per address per minute. */
+  connectsPerAddressPerMinute: 60
 }
 
 export type Tier = 'free' | 'plus'
@@ -125,11 +146,12 @@ interface Client {
 
 export class Room {
   private mac: Socket | null = null
-  private pendingMac: { socket: Socket; nonce: Bytes; deadline: number } | null = null
+  private pending = new Map<Socket, { nonce: Bytes; deadline: number }>()
   private clients = new Map<string, Client>()
   private nextClient = 1
   // Token bucket for byte rate, per machine.
   private tokens = LIMITS.bytesPerSecond
+  private msgTokens = LIMITS.messageBurst
   private lastRefill: number
   private quota: Quota = { day: '', bytes: 0 }
   private savedMb = 0
@@ -207,32 +229,50 @@ export class Room {
   /** A socket claiming to be the machine. Starts the challenge; nothing else yet. */
   machineConnected(socket: Socket): void {
     const nonce = this.hooks.randomNonce()
-    this.pendingMac = { socket, nonce, deadline: this.hooks.now() + LIMITS.authTimeoutMs }
+    // Anyone who knows a machine id (it is public) can open this socket. Each gets its
+    // own challenge, so a stranger cannot overwrite the real Mac's, and the oldest
+    // waiting socket is the one that goes when the table is full.
+    while (this.pending.size >= LIMITS.maxPendingAuth) {
+      const [oldest] = this.pending.keys()
+      this.pending.delete(oldest)
+      oldest.close(CLOSE.tooMany, 'too many unauthenticated sockets')
+    }
+    this.pending.set(socket, { nonce, deadline: this.hooks.now() + LIMITS.authTimeoutMs })
     socket.send(JSON.stringify({ t: 'challenge', nonce: b64(nonce) }))
   }
 
   /** Called by the host on a timer or before handling frames. */
   expirePendingAuth(): void {
-    if (this.pendingMac && this.hooks.now() > this.pendingMac.deadline) {
-      this.pendingMac.socket.close(CLOSE.unauthorized, 'auth timeout')
-      this.pendingMac = null
+    for (const [socket, p] of [...this.pending]) {
+      if (this.hooks.now() <= p.deadline) continue
+      this.pending.delete(socket)
+      socket.close(CLOSE.unauthorized, 'auth timeout')
     }
   }
 
-  async machineFrame(socket: Socket, text: string): Promise<void> {
-    if (this.overDailyBudget(text.length)) {
-      this.closeForQuota()
-      return
-    }
-    if (!this.charge(text.length, 'm2p')) return // over budget: drop silently
-    if (this.pendingMac && this.pendingMac.socket === socket) {
-      await this.finishAuth(text)
+  /** `wireBytes`: the frame's real size when the host knows it (a binary frame); else UTF-8 length of the text. */
+  async machineFrame(socket: Socket, text: string, wireBytes: number = byteLength(text)): Promise<void> {
+    // Before authentication a socket is nobody: its one frame (the signature) is not
+    // charged to the machine's budget, or a stranger who knows the public machine id
+    // could spend the real Mac's day and lock it out.
+    if (this.pending.has(socket)) {
+      if (wireBytes > LIMITS.maxPreAuthBytes) {
+        this.pending.delete(socket)
+        socket.close(CLOSE.protocol, 'frame too large before authentication')
+        return
+      }
+      await this.finishAuth(socket, text)
       return
     }
     if (socket !== this.mac) {
       socket.close(CLOSE.unauthorized, 'not authenticated')
       return
     }
+    if (this.overDailyBudget(wireBytes)) {
+      this.closeForQuota()
+      return
+    }
+    if (!this.charge(wireBytes, 'm2p')) return // over budget or too fast: drop silently
     let frame: { t?: string; c?: string; d?: unknown }
     try {
       frame = JSON.parse(text)
@@ -268,8 +308,8 @@ export class Room {
     }
   }
 
-  private async finishAuth(text: string): Promise<void> {
-    const pending = this.pendingMac!
+  private async finishAuth(socket: Socket, text: string): Promise<void> {
+    const pending = { socket, nonce: this.pending.get(socket)!.nonce }
     let frame: { t?: string; sig?: string }
     try {
       frame = JSON.parse(text)
@@ -284,7 +324,7 @@ export class Room {
         ok = false
       }
     }
-    this.pendingMac = null
+    this.pending.delete(socket)
     if (!ok) {
       pending.socket.close(CLOSE.unauthorized, 'bad signature')
       return
@@ -322,7 +362,7 @@ export class Room {
   }
 
   machineClosed(socket: Socket): void {
-    if (this.pendingMac?.socket === socket) this.pendingMac = null
+    this.pending.delete(socket)
     if (this.mac !== socket) return
     this.mac = null
     for (const c of this.clients.values()) c.socket.close(CLOSE.machineGone, 'machine disconnected')
@@ -367,20 +407,20 @@ export class Room {
     return id
   }
 
-  clientFrame(id: string, text: string): void {
+  clientFrame(id: string, text: string, wireBytes: number = byteLength(text)): void {
     if (!this.mac || !this.clients.has(id)) return
     this.clients.get(id)!.lastSeen = this.hooks.now()
-    if (text.length > LIMITS.maxFrameBytes) {
+    if (wireBytes > LIMITS.maxFrameBytes) {
       this.clients.get(id)!.socket.close(CLOSE.protocol, 'frame too large')
       this.clients.delete(id)
       this.mac.send(JSON.stringify({ t: 'close', c: id }))
       return
     }
-    if (this.overDailyBudget(text.length)) {
+    if (this.overDailyBudget(wireBytes)) {
       this.closeForQuota()
       return
     }
-    if (!this.charge(text.length, 'p2m')) return
+    if (!this.charge(wireBytes, 'p2m')) return
     this.mac.send(JSON.stringify({ t: 'msg', c: id, d: text }))
   }
 
@@ -438,8 +478,10 @@ export class Room {
     const elapsed = Math.max(0, now - this.lastRefill) / 1000
     this.tokens = Math.min(LIMITS.bytesPerSecond, this.tokens + elapsed * LIMITS.bytesPerSecond)
     this.lastRefill = now
-    if (this.tokens < bytes) return false
+    this.msgTokens = Math.min(LIMITS.messageBurst, this.msgTokens + elapsed * LIMITS.messagesPerSecond)
+    if (this.tokens < bytes || this.msgTokens < 1) return false
     this.tokens -= bytes
+    this.msgTokens -= 1
     this.quota.bytes += bytes
     // Split by direction, so "how did we burn 50MB overnight?" has an answer:
     // a fat m2p day is mirrors/transcripts going OUT, a fat p2m day is coming IN.
@@ -467,7 +509,9 @@ export class Room {
       this.quota = { day, bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0 }
       this.savedMb = 0
     }
-    return this.quota.bytes + bytes > this.dailyLimit
+    const msgs = (this.quota.m2pMsgs ?? 0) + (this.quota.p2mMsgs ?? 0)
+    const msgLimit = this.tier === 'plus' ? LIMITS.messagesPerDayPlus : LIMITS.messagesPerDay
+    return this.quota.bytes + bytes > this.dailyLimit || msgs >= msgLimit
   }
 
   /** Everyone is told the same thing; the Mac's reconnects fail the same way until tomorrow. */
@@ -479,9 +523,79 @@ export class Room {
     this.clients.clear()
     this.mac?.close(CLOSE.quota, reason)
     this.mac = null
-    this.pendingMac?.socket.close(CLOSE.quota, reason)
-    this.pendingMac = null
+    for (const socket of this.pending.keys()) socket.close(CLOSE.quota, reason)
+    this.pending.clear()
   }
+}
+
+/** Real size on the wire. `string.length` counts UTF-16 units: CJK is 3 bytes each, emoji 4 bytes for 2 units. */
+export function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+/** Constant-time string comparison for secrets. */
+export function safeEqual(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a)
+  const y = new TextEncoder().encode(b)
+  let d = x.length ^ y.length
+  for (let i = 0; i < Math.max(x.length, y.length); i++) d |= (x[i] ?? 0) ^ (y[i] ?? 0)
+  return d === 0
+}
+
+/** The bucket an address counts in: IPv4 as is, IPv6 by its /64 (one household, not one temporary address). */
+export function addressKey(ip: string | null | undefined): string {
+  const a = (ip ?? '').trim().toLowerCase()
+  if (!a) return 'unknown'
+  if (!a.includes(':')) return a
+  const v4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(a)
+  if (v4) return v4[1]
+  const [head, tail = ''] = a.split('::')
+  const h = head ? head.split(':') : []
+  const t = tail ? tail.split(':') : []
+  const groups = a.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h
+  return groups.slice(0, 4).map((g) => g.padStart(4, '0')).join(':') + '::/64'
+}
+
+/** What an AddressGate remembers about one address. */
+export interface GateState {
+  day: string
+  machines: string[]
+  clientRooms: string[]
+  minute: number
+  hits: number
+}
+export type GateVerdict = 'ok' | 'too-many-machines' | 'too-many-rooms' | 'too-fast'
+
+/**
+ * Per-address admission, so budgets cannot be multiplied by minting machine ids.
+ * Pure: the host loads the state, calls this, stores the returned state.
+ */
+export function gateAdmit(
+  prev: GateState | null | undefined,
+  role: 'machine' | 'client',
+  machineId: string,
+  now: number,
+  machinesPerDay: number = LIMITS.machinesPerAddressPerDay
+): { state: GateState; verdict: GateVerdict } {
+  const day = utcDay(now)
+  const minute = Math.floor(now / 60_000)
+  const st: GateState =
+    prev && prev.day === day
+      ? { ...prev, machines: [...prev.machines], clientRooms: [...prev.clientRooms] }
+      : { day, machines: [], clientRooms: [], minute, hits: 0 }
+  if (st.minute !== minute) {
+    st.minute = minute
+    st.hits = 0
+  }
+  st.hits++
+  if (st.hits > LIMITS.connectsPerAddressPerMinute) return { state: st, verdict: 'too-fast' }
+  const list = role === 'machine' ? st.machines : st.clientRooms
+  if (!list.includes(machineId)) {
+    if (role === 'machine' && list.length >= machinesPerDay) return { state: st, verdict: 'too-many-machines' }
+    if (role === 'client' && list.length >= LIMITS.clientRoomsPerAddressPerDay) return { state: st, verdict: 'too-many-rooms' }
+    list.push(machineId)
+  }
+  return { state: st, verdict: 'ok' }
 }
 
 /** YYYY-MM-DD in UTC. */

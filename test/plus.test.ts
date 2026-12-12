@@ -56,7 +56,8 @@ beforeAll(() => {
   otherKey = o.key
 })
 
-const NOW = Date.now()
+// Ahead of the openssl-made certs' validFrom (whole seconds, created after module load).
+const NOW = Date.now() + 10_000
 const rootSha = () => createHash('sha256').update(rootDer).digest('hex')
 const opts = () => ({ rootDer, rootSha256: rootSha(), now: NOW })
 const MACHINE = 'ab'.repeat(32)
