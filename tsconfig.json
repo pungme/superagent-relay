@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/core.ts", "src/node.ts", "src/push.ts"]
+  "include": ["src/core.ts", "src/node.ts", "src/push.ts", "src/plus-node.ts", "src/plus/*.ts"]
 }

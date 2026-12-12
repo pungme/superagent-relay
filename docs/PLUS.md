@@ -22,3 +22,20 @@ Status: relay side built; payments NOT wired (no App Store Connect / Stripe prod
 - Mac (Electron, direct download): Stripe Checkout for the same product, webhook (`invoice.paid`,
   `customer.subscription.deleted`) calls the same endpoint.
 - One entitlement per machine id regardless of where it was bought.
+
+## Verifier (built, not deployed)
+
+`src/plus/*` + `src/plus-node.ts`: a separate small Node service (the relay stays blind and holds no receipts).
+Run: `npm run build && node dist/plus-node.js`. Env: see the header of `src/plus-node.ts`. Test mode =
+`APPLE_ALLOW_SANDBOX=1` and Stripe test keys.
+
+- `POST /apple/transaction {machineId, signedTransaction}` — verifies the JWS chain to the pinned Apple Root CA - G3
+  (`certs/AppleRootCA-G3.cer`, SHA-256 pinned in code), bundle id, product id, environment, and that the purchase's
+  `appAccountToken` equals the UUID derived from that machine id; remembers originalTransactionId → machine; grants.
+- `POST /apple/notifications` — App Store Server Notifications V2 (renew, expire, refund) → same grant/revoke.
+- `POST /stripe/webhook` — verifies `Stripe-Signature`; subscription created/updated/deleted → grant/revoke.
+- `POST /stripe/checkout {machineId}` — creates a Checkout Session with the machine id on the subscription.
+- Every grant is one call to the relay's `/admin/entitlement`. Only this service holds the admin token.
+
+Still needed from you: App Store Connect subscription + product id, App Store Server Notifications URL, Stripe
+product/price, webhook endpoint, hosting for this service, and the relay's `RELAY_ADMIN_TOKEN`.
