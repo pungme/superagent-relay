@@ -41,6 +41,8 @@ export interface RoomHooks {
   log?(line: string): void
   /** Persist the day's byte count (called at most once per MB relayed). */
   saveQuota?(q: Quota): void
+  /** Persist the machine's paid entitlement (null = back to free). */
+  saveEntitlement?(e: Entitlement | null): void
 }
 
 export const LIMITS = {
@@ -66,7 +68,23 @@ export const LIMITS = {
    * genuinely huge data runaway. Normal use is tens of MB.
    */
   bytesPerDay: 500_000_000,
+  /** The same guardrail for a machine with a paid entitlement ("Plus"). */
+  bytesPerDayPlus: 5_000_000_000,
   authTimeoutMs: 10_000
+}
+
+export type Tier = 'free' | 'plus'
+
+/**
+ * What a machine has paid for. Set by the relay's admin endpoint, which only the
+ * payment webhooks (App Store Server Notifications, Stripe) call, never by a
+ * client. `until` is the end of the paid period (ms since epoch); past it the
+ * machine is free again without anyone having to cancel anything.
+ */
+export interface Entitlement {
+  tier: 'plus'
+  until: number
+  source: 'apple' | 'stripe' | 'manual'
 }
 
 /** Bytes a machine has relayed today, as the host persists it across restarts. */
@@ -117,6 +135,7 @@ export class Room {
   private savedMb = 0
   /** The UTC day the machine was kicked for spending its budget, if any. */
   private quotaLockedDay = ''
+  private entitlement: Entitlement | null = null
 
   constructor(
     readonly machineId: string,
@@ -136,6 +155,35 @@ export class Room {
   get usage(): Quota {
     return { ...this.quota }
   }
+  /** The tier in force right now: an expired entitlement is free. */
+  get tier(): Tier {
+    return this.entitlement && this.entitlement.until > this.hooks.now() ? this.entitlement.tier : 'free'
+  }
+  /** Today's byte budget for this machine's tier. */
+  get dailyLimit(): number {
+    return this.tier === 'plus' ? LIMITS.bytesPerDayPlus : LIMITS.bytesPerDay
+  }
+  get currentEntitlement(): Entitlement | null {
+    return this.entitlement ? { ...this.entitlement } : null
+  }
+
+  /**
+   * Grant, extend or revoke (null) the paid tier. A machine locked out today for
+   * spending the free budget is let back in at once when the new budget has
+   * room: someone who just paid must not wait for midnight.
+   */
+  setEntitlement(e: Entitlement | null): void {
+    this.entitlement = e ? { ...e } : null
+    this.hooks.saveEntitlement?.(this.entitlement)
+    if (this.quotaLockedDay && this.quota.bytes < this.dailyLimit) this.quotaLockedDay = ''
+    this.announceUsage()
+  }
+
+  /** Restore a persisted entitlement (host start-up). */
+  restoreEntitlement(e: Entitlement | null | undefined): void {
+    this.entitlement = e ? { ...e } : null
+  }
+
   /** Restore a persisted count; anything from another day is ignored. */
   /**
    * Forget today's byte count. The budget is a guardrail against a runaway
@@ -290,7 +338,7 @@ export class Room {
       // phone shown a generic "offline" reads it as "Mac asleep" and the
       // person walks over to wake a Mac that is wide awake and locked out.
       if (this.quotaLockedDay === utcDay(this.hooks.now())) {
-        socket.send('{"t":"offline","reason":"quota"}')
+        socket.send(JSON.stringify({ t: 'offline', reason: 'quota', tier: this.tier, limit: this.dailyLimit }))
         socket.close(CLOSE.quota, 'daily byte budget used up; back tomorrow (UTC)')
         return null
       }
@@ -377,7 +425,9 @@ export class Room {
       t: 'usage',
       day: this.quota.day,
       bytes: this.quota.bytes,
-      limit: LIMITS.bytesPerDay
+      limit: this.dailyLimit,
+      tier: this.tier,
+      ...(this.entitlement && this.tier === 'plus' ? { until: this.entitlement.until } : {})
     })
     this.mac?.send(frame)
     for (const c of this.clients.values()) c.socket.send(frame)
@@ -417,7 +467,7 @@ export class Room {
       this.quota = { day, bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0 }
       this.savedMb = 0
     }
-    return this.quota.bytes + bytes > LIMITS.bytesPerDay
+    return this.quota.bytes + bytes > this.dailyLimit
   }
 
   /** Everyone is told the same thing; the Mac's reconnects fail the same way until tomorrow. */
@@ -481,4 +531,24 @@ export function route(path: string): { role: 'machine' | 'client'; machineId: st
   const m = /^\/(m|c)\/([0-9a-f]{64})\/?$/.exec(path)
   if (!m) return null
   return { role: m[1] === 'm' ? 'machine' : 'client', machineId: m[2] }
+}
+
+/**
+ * Reads the admin endpoint's JSON body: `{"tier":"free"}` revokes,
+ * `{"tier":"plus","until":<ms>,"source":"apple"|"stripe"|"manual"}` grants.
+ * Anything else is 'bad' — a typo must never silently grant or revoke.
+ */
+export function parseEntitlement(body: string): Entitlement | null | 'bad' {
+  let j: { tier?: unknown; until?: unknown; source?: unknown }
+  try {
+    j = JSON.parse(body)
+  } catch {
+    return 'bad'
+  }
+  if (!j || typeof j !== 'object') return 'bad'
+  if (j.tier === 'free') return null
+  if (j.tier !== 'plus') return 'bad'
+  if (typeof j.until !== 'number' || !Number.isFinite(j.until) || j.until <= 0) return 'bad'
+  if (j.source !== 'apple' && j.source !== 'stripe' && j.source !== 'manual') return 'bad'
+  return { tier: 'plus', until: j.until, source: j.source }
 }

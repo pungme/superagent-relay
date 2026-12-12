@@ -53,7 +53,7 @@ Every room is capped so one machine can't crowd out the others (numbers in `src/
 | phones per machine | 8 | extra phones are refused (`4429`) |
 | phones per address per machine | 3 | keeps a stranger who learned a machine id from filling the slots (`4429`) |
 | bytes per second per machine | 2 MB/s | frames over the rate are dropped |
-| bytes per UTC day per machine | 500 MB | everyone in the room is closed with `4413`; the machine is back after midnight UTC |
+| bytes per UTC day per machine | 500 MB (5 GB with a Plus entitlement, see `docs/PLUS.md`) | everyone in the room is closed with `4413`; the machine is back after midnight UTC |
 
 The daily count survives Durable Object eviction (persisted once per MB).
 

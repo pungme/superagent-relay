@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { generateKeyPairSync, sign, createPublicKey, verify as edVerify, randomBytes } from 'node:crypto'
-import { Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
+import { parseEntitlement, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
 
 class FakeSocket implements Socket {
   sent: string[] = []
@@ -89,7 +89,7 @@ describe('Room', () => {
     expect(room.hasMachine).toBe(false)
     const phone = new FakeSocket()
     expect(room.clientConnected(phone)).toBeNull()
-    expect(phone.sent).toEqual(['{"t":"offline","reason":"quota"}'])
+    expect(JSON.parse(phone.sent[0])).toMatchObject({ t: 'offline', reason: 'quota', tier: 'free', limit: LIMITS.bytesPerDay })
     expect(phone.closed?.code).toBe(CLOSE.quota)
   })
 
@@ -313,5 +313,75 @@ describe('helpers', () => {
     expect(isAllowed(machineId, `deadbeef00, ${machineId}`)).toBe(true)
     expect(isAllowed(machineId, 'deadbeef00')).toBe(false)
     expect(isAllowed(machineId, 'abc')).toBe(true) // too short to name anyone: ignored
+  })
+})
+
+describe('Plus entitlement', () => {
+  const plus = (until: number) => ({ tier: 'plus' as const, until, source: 'apple' as const })
+  const lastUsage = (s: FakeSocket) =>
+    JSON.parse([...s.sent].reverse().find((t) => t.includes('"t":"usage"'))!)
+
+  it('is free by default, with the 500 MB budget in every usage frame', async () => {
+    const { room, mac } = await authedRoom()
+    expect(room.tier).toBe('free')
+    expect(room.dailyLimit).toBe(500_000_000)
+    room.clientConnected(new FakeSocket())
+    expect(lastUsage(mac)).toMatchObject({ tier: 'free', limit: 500_000_000 })
+  })
+
+  it('raises the budget to 5 GB while paid and tells everyone at once', async () => {
+    const { room, mac } = await authedRoom()
+    const phone = new FakeSocket()
+    room.clientConnected(phone)
+    room.setEntitlement(plus(now + 86_400_000))
+    expect(room.dailyLimit).toBe(5_000_000_000)
+    expect(lastUsage(phone)).toMatchObject({ tier: 'plus', limit: 5_000_000_000 })
+    expect(lastUsage(mac).until).toBe(now + 86_400_000)
+  })
+
+  it('lets a machine that just paid back in, same day', async () => {
+    const { room, mac } = await authedRoom()
+    room.restoreQuota({ day: utcDay(now), bytes: LIMITS.bytesPerDay - 1 })
+    await room.machineFrame(mac, 'x'.repeat(10))
+    expect(room.hasMachine).toBe(false)
+    room.setEntitlement(plus(now + 86_400_000))
+    // The Mac reconnects and is not turned away for the free budget.
+    const mac2 = new FakeSocket()
+    room.machineConnected(mac2)
+    const sig = sign(null, Buffer.from(unb64(mac2.last().nonce as string)), privateKey)
+    await room.machineFrame(mac2, JSON.stringify({ t: 'auth', sig: b64(new Uint8Array(sig)) }))
+    expect(room.hasMachine).toBe(true)
+    expect(mac2.closed).toBeNull()
+    const phone = new FakeSocket()
+    expect(room.clientConnected(phone)).not.toBeNull()
+    expect(phone.closed).toBeNull()
+  })
+
+  it('goes back to free when the paid period ends, without anyone cancelling', async () => {
+    const { room } = await authedRoom()
+    room.setEntitlement(plus(now + 1000))
+    expect(room.tier).toBe('plus')
+    now += 2000
+    expect(room.tier).toBe('free')
+    expect(room.dailyLimit).toBe(LIMITS.bytesPerDay)
+  })
+
+  it('revokes, and persists both ways', async () => {
+    const saved: unknown[] = []
+    const room = new Room(machineId, machineIdToKey(machineId)!, { ...hooks, saveEntitlement: (e) => saved.push(e) })
+    room.setEntitlement(plus(now + 5000))
+    room.setEntitlement(null)
+    expect(saved).toEqual([plus(now + 5000), null])
+    expect(room.tier).toBe('free')
+    room.restoreEntitlement(plus(now + 5000))
+    expect(room.tier).toBe('plus')
+  })
+
+  it('parses only well-formed grants', () => {
+    expect(parseEntitlement('{"tier":"free"}')).toBeNull()
+    expect(parseEntitlement('{"tier":"plus","until":123,"source":"stripe"}')).toEqual({ tier: 'plus', until: 123, source: 'stripe' })
+    for (const bad of ['', 'nope', '{}', '{"tier":"plus"}', '{"tier":"plus","until":"1","source":"apple"}',
+      '{"tier":"plus","until":1,"source":"me"}', '{"tier":"gold","until":1,"source":"apple"}', '{"tier":"plus","until":-1,"source":"apple"}'])
+      expect(parseEntitlement(bad)).toBe('bad')
   })
 })

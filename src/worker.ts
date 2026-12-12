@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
-import { Room, route, machineIdToKey, isAllowed, CLOSE, type Socket, type RoomHooks, type Quota } from './core'
+import { Room, route, machineIdToKey, isAllowed, CLOSE, type Socket, type RoomHooks, type Quota, type Entitlement } from './core'
+import { parseEntitlement } from './core'
 import { makePusherWith, readPushConfig } from './push'
 
 /**
@@ -15,7 +16,11 @@ export interface Env {
   APNS_BUNDLE_ID?: string
   /** Optional: only these machine ids (or ≥8-char prefixes) may use this relay. */
   RELAY_ALLOWED_MACHINES?: string
-  /** Lets `POST /admin/quota/<machineId>` clear today's byte count. */
+  /**
+   * Lets `POST /admin/quota/<machineId>` clear today's byte count, and
+   * `POST /admin/entitlement/<machineId>` grant or revoke the paid tier (the
+   * payment webhooks call it; see docs/PLUS.md).
+   */
   RELAY_ADMIN_TOKEN?: string
 }
 
@@ -36,6 +41,17 @@ export default {
       if (!/^[0-9a-f]{64}$/.test(machineId)) return new Response('bad machine id', { status: 400 })
       const room = env.ROOMS.get(env.ROOMS.idFromName(machineId))
       return room.fetch(new Request('https://relay.internal/reset-quota', { method: 'POST' }))
+    }
+    if (url.pathname.startsWith('/admin/entitlement/')) {
+      const token = request.headers.get('x-admin-token') ?? ''
+      const want = env.RELAY_ADMIN_TOKEN ?? ''
+      if (!want || token !== want) return new Response('unauthorized', { status: 401 })
+      if (request.method !== 'POST') return new Response('POST only', { status: 405 })
+      const machineId = url.pathname.slice('/admin/entitlement/'.length)
+      if (!/^[0-9a-f]{64}$/.test(machineId)) return new Response('bad machine id', { status: 400 })
+      const body = await request.text()
+      const room = env.ROOMS.get(env.ROOMS.idFromName(machineId))
+      return room.fetch(new Request('https://relay.internal/set-entitlement', { method: 'POST', body }))
     }
     const target = route(url.pathname)
     if (!target) return new Response('not found', { status: 404 })
@@ -90,7 +106,8 @@ export class MachineRoom extends DurableObject<Env> {
       now: () => Date.now(),
       push: cfg ? makePusherWith(cfg, crypto.subtle, (u, i) => fetch(u, i)) : undefined,
       // Once per MB, so a day's count survives eviction without a write per frame.
-      saveQuota: (q) => void this.ctx.storage.put('quota', q)
+      saveQuota: (q) => void this.ctx.storage.put('quota', q),
+      saveEntitlement: (e) => void (e ? this.ctx.storage.put('entitlement', e) : this.ctx.storage.delete('entitlement'))
     }
     this.room = new Room(machineId, key, hooks)
     // Sockets that outlived the object (hibernation) re-attach to the fresh
@@ -121,6 +138,7 @@ export class MachineRoom extends DurableObject<Env> {
     if (this.quotaLoaded) return
     this.quotaLoaded = true
     room.restoreQuota((await this.ctx.storage.get<Quota>('quota')) ?? null)
+    room.restoreEntitlement((await this.ctx.storage.get<Entitlement>('entitlement')) ?? null)
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -129,6 +147,15 @@ export class MachineRoom extends DurableObject<Env> {
       this.quotaLoaded = true
       this.room?.clearQuota()
       return Response.json({ ok: true, cleared: true })
+    }
+    if (new URL(request.url).pathname === '/set-entitlement') {
+      const room = this.ensureRoom()
+      if (!room) return new Response('bad machine id', { status: 400 })
+      await this.hydrate(room)
+      const parsed = parseEntitlement(await request.text())
+      if (parsed === 'bad') return new Response('bad entitlement', { status: 400 })
+      room.setEntitlement(parsed)
+      return Response.json({ ok: true, tier: room.tier, limit: room.dailyLimit })
     }
     const target = route(new URL(request.url).pathname)
     if (!target) return new Response('not found', { status: 404 })
