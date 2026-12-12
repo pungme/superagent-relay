@@ -1,0 +1,49 @@
+# Manual deploy of the relay to Cloudflare, then live checks against it.
+# Needs the repo secret CLOUDFLARE_API_TOKEN ("Edit Cloudflare Workers" template).
+# CLOUDFLARE_ACCOUNT_ID is optional (only when the token sees more than one account).
+name: Deploy relay
+on:
+  workflow_dispatch:
+concurrency: deploy-relay
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      RELAY_HTTP: https://superagent-relay.superagent-relay.workers.dev
+      RELAY_WS: wss://superagent-relay.superagent-relay.workers.dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Secret present
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::Repo secret CLOUDFLARE_API_TOKEN is missing"; exit 1; }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npx vitest run
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy
+      - name: Live check — health
+        run: |
+          sleep 10
+          body=$(curl -sf -m 20 "$RELAY_HTTP/healthz")
+          echo "$body"
+          echo "$body" | grep -q '"ok":true'
+      - name: Live check — admin endpoints refuse without the token
+        run: |
+          id=$(printf 'a%.0s' $(seq 64))
+          for m in GET POST; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -X $m "$RELAY_HTTP/admin/quota/$id")
+            echo "$m /admin/quota -> $code"
+            test "$code" = 401
+          done
+      - name: Live check — a throwaway Mac and phone connect and talk
+        run: node test/live.mjs "$RELAY_WS"
