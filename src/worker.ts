@@ -2,6 +2,10 @@ import { DurableObject } from 'cloudflare:workers'
 import { Room, route, machineIdToKey, isAllowed, CLOSE, type Socket, type RoomHooks, type Quota, type Entitlement } from './core'
 import { parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, LIMITS, type GateState } from './core'
 import { makePusherWith, readPushConfig } from './push'
+import { createPlusHandler, type PlusConfig } from './plus/server'
+import type { Store } from './plus/store'
+import { APPLE_ROOT_G3_B64 } from './plus/apple-root'
+import { b64 } from './plus/x509'
 
 /**
  * The relay as a Cloudflare Worker: one Durable Object per machine id, using
@@ -10,6 +14,18 @@ import { makePusherWith, readPushConfig } from './push'
 
 export interface Env {
   ROOMS: DurableObjectNamespace<MachineRoom>
+  /** Superagent Plus: which machine each Apple subscription belongs to. */
+  PLUS_INDEX: DurableObjectNamespace<PlusIndex>
+  /** Plus (public config, wrangler.toml [vars]). */
+  APPLE_BUNDLE_ID?: string
+  PLUS_PRODUCT_IDS?: string
+  APPLE_ALLOW_SANDBOX?: string
+  /** Plus for the Mac (optional secrets; without them /plus/stripe/* answers 404). */
+  STRIPE_WEBHOOK_SECRET?: string
+  STRIPE_SECRET_KEY?: string
+  STRIPE_PRICE_ID?: string
+  STRIPE_SUCCESS_URL?: string
+  STRIPE_CANCEL_URL?: string
   /** Per-address admission (see AddressGate). Optional so an older deployment keeps working. */
   GATES?: DurableObjectNamespace<AddressGate>
   /** Different machine ids one address may connect as a machine per UTC day (default LIMITS.machinesPerAddressPerDay). */
@@ -58,6 +74,8 @@ export default {
       const room = env.ROOMS.get(env.ROOMS.idFromName(machineId))
       return room.fetch(new Request('https://relay.internal/set-entitlement', { method: 'POST', body }))
     }
+    // Superagent Plus: the purchase checker lives in this same Worker, no separate host.
+    if (url.pathname.startsWith('/plus/')) return plusHandler(env)(new Request(new URL(url.pathname.slice('/plus'.length) + url.search, url.origin), request))
     const target = route(url.pathname)
     if (!target) return new Response('not found', { status: 404 })
     if (!isAllowed(target.machineId, env.RELAY_ALLOWED_MACHINES)) {
@@ -78,6 +96,56 @@ export default {
     }
     const id = env.ROOMS.idFromName(target.machineId)
     return env.ROOMS.get(id).fetch(request)
+  }
+}
+
+/** The Plus checker for one request: Apple/Stripe checks here, the grant goes straight to the machine's room. */
+function plusHandler(env: Env): (req: Request) => Promise<Response> {
+  const index = env.PLUS_INDEX.get(env.PLUS_INDEX.idFromName('index'))
+  const store: Store = {
+    get: async (k) => {
+      const r = await index.fetch(`https://plus.internal/?k=${encodeURIComponent(k)}`)
+      return r.status === 200 ? await r.text() : undefined
+    },
+    set: async (k, v) => {
+      await index.fetch(`https://plus.internal/?k=${encodeURIComponent(k)}`, { method: 'PUT', body: v })
+    }
+  }
+  const st = env.STRIPE_WEBHOOK_SECRET && env.STRIPE_SECRET_KEY && env.STRIPE_PRICE_ID && env.STRIPE_SUCCESS_URL && env.STRIPE_CANCEL_URL
+  const cfg: PlusConfig = {
+    apple: {
+      bundleId: env.APPLE_BUNDLE_ID ?? '',
+      productIds: (env.PLUS_PRODUCT_IDS ?? '').split(',').filter(Boolean),
+      allowSandbox: env.APPLE_ALLOW_SANDBOX === '1',
+      rootDer: b64.decode(APPLE_ROOT_G3_B64)
+    },
+    stripe: st
+      ? { webhookSecret: env.STRIPE_WEBHOOK_SECRET!, secretKey: env.STRIPE_SECRET_KEY!, priceId: env.STRIPE_PRICE_ID!, successUrl: env.STRIPE_SUCCESS_URL!, cancelUrl: env.STRIPE_CANCEL_URL! }
+      : undefined
+  }
+  return createPlusHandler(cfg, {
+    store,
+    now: () => Date.now(),
+    fetch: (u, i) => fetch(u, i),
+    grant: async (machineId, grant) => {
+      const room = env.ROOMS.get(env.ROOMS.idFromName(machineId))
+      const r = await room.fetch(new Request('https://relay.internal/set-entitlement', { method: 'POST', body: JSON.stringify(grant) }))
+      if (!r.ok) throw new Error(`relay refused the entitlement (${r.status})`)
+    }
+  })
+}
+
+/** One small Durable Object that remembers which machine an Apple subscription belongs to. */
+export class PlusIndex extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const k = new URL(request.url).searchParams.get('k') ?? ''
+    if (!k) return new Response('bad key', { status: 400 })
+    if (request.method === 'PUT') {
+      await this.ctx.storage.put(k, await request.text())
+      return new Response('ok')
+    }
+    const v = await this.ctx.storage.get<string>(k)
+    return v === undefined ? new Response('', { status: 404 }) : new Response(v)
   }
 }
 

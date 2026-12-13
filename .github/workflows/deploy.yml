@@ -45,5 +45,11 @@ jobs:
             echo "$m /admin/quota -> $code"
             test "$code" = 401
           done
+      - name: Live check — the Plus purchase checker answers and refuses junk
+        run: |
+          curl -sf -m 20 "$RELAY_HTTP/plus/healthz" | grep -q '"ok":true'
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST -d '{"machineId":"short"}' "$RELAY_HTTP/plus/apple/transaction")
+          echo "POST /plus/apple/transaction (junk) -> $code"
+          test "$code" = 400
       - name: Live check — a throwaway Mac and phone connect and talk
         run: node test/live.mjs "$RELAY_WS"

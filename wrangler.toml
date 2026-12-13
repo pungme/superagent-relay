@@ -10,6 +10,10 @@ class_name = "MachineRoom"
 name = "GATES"
 class_name = "AddressGate"
 
+[[durable_objects.bindings]]
+name = "PLUS_INDEX"
+class_name = "PlusIndex"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["MachineRoom"]
@@ -18,6 +22,17 @@ new_sqlite_classes = ["MachineRoom"]
 tag = "v2"
 new_sqlite_classes = ["AddressGate"]
 
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["PlusIndex"]
+
 # Secrets (set with `wrangler secret put`): APNS_KEY (the .p8 PEM), APNS_KEY_ID,
 # APNS_TEAM_ID, APNS_BUNDLE_ID. Without them the relay still relays; only push
 # is disabled.
+
+# Superagent Plus (public values, not secrets). Routes live under /plus/* on this same Worker.
+[vars]
+APPLE_BUNDLE_ID = "dev.pungme.superagent.ios"
+PLUS_PRODUCT_IDS = "dev.pungme.superagent.plus.monthly"
+# 1 while testing with TestFlight/sandbox purchases; set to "" for production-only.
+APPLE_ALLOW_SANDBOX = "1"

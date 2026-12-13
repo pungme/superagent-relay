@@ -1,8 +1,7 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { Grant } from './apple.js'
 
-/** Verifies `Stripe-Signature: t=…,v1=…` over the RAW body. */
-export function verifyStripeSignature(raw: string, header: string | null, secret: string, nowMs: number, toleranceSec = 300): boolean {
+/** Verifies `Stripe-Signature: t=…,v1=…` over the RAW body (HMAC-SHA256, checked in constant time by WebCrypto). */
+export async function verifyStripeSignature(raw: string, header: string | null, secret: string, nowMs: number, toleranceSec = 300): Promise<boolean> {
   if (!header || !secret) return false
   let t = ''
   const v1: string[] = []
@@ -13,8 +12,13 @@ export function verifyStripeSignature(raw: string, header: string | null, secret
   }
   const ts = Number(t)
   if (!Number.isFinite(ts) || Math.abs(nowMs / 1000 - ts) > toleranceSec) return false
-  const want = createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')
-  return v1.some((s) => s.length === want.length && timingSafeEqual(Buffer.from(s), Buffer.from(want)))
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'])
+  for (const sig of v1) {
+    if (!/^[0-9a-f]{64}$/.test(sig)) continue
+    const bytes = new Uint8Array(sig.match(/../g)!.map((h) => parseInt(h, 16)))
+    if (await crypto.subtle.verify('HMAC', key, bytes, new TextEncoder().encode(`${t}.${raw}`))) return true
+  }
+  return false
 }
 
 interface StripeSub {

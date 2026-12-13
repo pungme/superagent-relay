@@ -1,5 +1,25 @@
 # Superagent Plus — deploy plan (ready, not deployed)
 
+**Primary path: no new host, no new account, no cost.** The purchase checker runs inside the existing relay
+Cloudflare Worker, under `/plus/*` (Apple checks use WebCrypto only, so they run on Workers). A purchase goes
+app → `https://superagent-relay.superagent-relay.workers.dev/plus/apple/transaction` → the Worker verifies Apple's
+signed transaction and tells the machine's own Durable Object directly (no admin token, no HTTP hop). A small
+`PlusIndex` Durable Object remembers which machine each Apple subscription belongs to. Free-plan Workers are enough:
+a purchase is a few requests.
+
+To ship it: run the existing GitHub workflow **Deploy relay** (Actions → Deploy relay → Run workflow). It type-checks,
+tests, `wrangler deploy`s (which applies the v3 migration for `PlusIndex`) and live-checks `/plus/healthz`.
+It needs the repo secret `CLOUDFLARE_API_TOKEN`, already used for relay deploys. **No Plus secret is needed for iPhone.**
+
+Then, in the iOS app: `PlusVerifierURL` in project.yml = `https://superagent-relay.superagent-relay.workers.dev/plus`
+(the app appends `/apple/transaction`), and App Store Connect → Server Notifications URL (V2, production and sandbox) =
+`https://superagent-relay.superagent-relay.workers.dev/plus/apple/notifications`.
+Mac/Stripe later: `wrangler secret put STRIPE_WEBHOOK_SECRET|STRIPE_SECRET_KEY|STRIPE_PRICE_ID|STRIPE_SUCCESS_URL|STRIPE_CANCEL_URL`.
+
+Fallback hosts (Hetzner/Fly.io scripts below) are kept only in case the Worker route ever needs to move.
+
+---
+
 State: verifier code, tests and a Dockerfile are ready. Nothing is deployed, no secret is set.
 Apple side is done: subscription `dev.pungme.superagent.plus.monthly` ($2.99/month, group "Superagent Plus",
 app 6806598776) exists and is `READY_TO_SUBMIT`.

@@ -9,5 +9,5 @@
     "lib": ["ES2022", "WebWorker"],
     "types": ["@cloudflare/workers-types"]
   },
-  "include": ["src/core.ts", "src/worker.ts", "src/push.ts"]
+  "include": ["src/core.ts", "src/worker.ts", "src/push.ts", "src/plus/apple.ts", "src/plus/apple-root.ts", "src/plus/x509.ts", "src/plus/stripe.ts", "src/plus/store.ts", "src/plus/server.ts"]
 }
