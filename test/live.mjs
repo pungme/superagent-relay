@@ -33,6 +33,8 @@ const wait = (ws, pred = () => true) =>
     if (q.closed !== null) return reject(new Error(`closed ${q.closed}`))
     q.waiters.push({ pred, resolve, reject })
   })
+// The relay's own bookkeeping (`usage`) can arrive at any time; payload checks skip it.
+const notUsage = (t) => !t.includes('"t":"usage"')
 const closed = (ws) => new Promise((r) => ws.addEventListener('close', (e) => r(e.code), { once: true }))
 
 process.on('uncaughtException', (e) => { console.log('FAIL crashed: ' + e.message); process.exit(2) })
@@ -71,7 +73,7 @@ phone.send('CIPHERTEXT-FROM-PHONE')
 const msg = JSON.parse(await wait(mac, (t) => t.includes('"msg"')))
 check('phone → machine verbatim', msg.c === open.c && msg.d === 'CIPHERTEXT-FROM-PHONE')
 mac.send(JSON.stringify({ t: 'msg', c: open.c, d: 'CIPHERTEXT-FROM-MAC' }))
-check('machine → phone verbatim', (await wait(phone)) === 'CIPHERTEXT-FROM-MAC')
+check('machine → phone verbatim', (await wait(phone, notUsage)) === 'CIPHERTEXT-FROM-MAC')
 mac.send('{"t":"ping"}')
 check('ping/pong', (await wait(mac, (t) => t.includes('pong'))) === '{"t":"pong"}')
 
@@ -95,7 +97,7 @@ if (idle > 0) {
   const late = JSON.parse(await wait(mac, (t) => t.includes('AFTER-IDLE')))
   check('phone → machine after idle', late.d === 'AFTER-IDLE-FROM-PHONE')
   mac.send(JSON.stringify({ t: 'msg', c: open.c, d: 'AFTER-IDLE-FROM-MAC' }))
-  check('machine → phone after idle', (await wait(phone)) === 'AFTER-IDLE-FROM-MAC')
+  check('machine → phone after idle', (await wait(phone, notUsage)) === 'AFTER-IDLE-FROM-MAC')
 }
 
 // 5. machine leaves → phone dropped with 4410
