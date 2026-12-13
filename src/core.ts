@@ -62,10 +62,9 @@ export const LIMITS = {
   clientStaleMs: 100_000,
   bytesPerSecond: 2_000_000, // per machine, both directions
   /**
-   * Per machine per UTC day. Our own byte guardrail — NOT the limit that bites
-   * first. The free tier's Durable Object *request* cap (100k/day, one per
-   * incoming WebSocket message) is hit long before this; this only stops a
-   * genuinely huge data runaway. Normal use is tens of MB.
+   * Per machine per UTC day: a SECONDARY guard. Cloudflare does not bill relayed
+   * bytes; what runs out is Durable Object requests (see requestsPerDay). This
+   * only stops a genuinely huge data runaway. Normal use is tens of MB.
    */
   bytesPerDay: 500_000_000,
   /** The same guardrail for a machine with a paid entitlement ("Plus"). */
@@ -78,9 +77,22 @@ export const LIMITS = {
   /** Frames per second per machine, both directions. Every frame is a billed Durable Object request. */
   messagesPerSecond: 100,
   messageBurst: 200,
-  /** Frames per machine per UTC day: the request-count twin of the byte budget. */
-  messagesPerDay: 300_000,
-  messagesPerDayPlus: 3_000_000,
+  /**
+   * How Cloudflare turns incoming WebSocket messages into billed Durable Object
+   * requests: 20 messages = 1 request (documented for paid plans; the worker can
+   * override it with RELAY_MESSAGES_PER_REQUEST). Outgoing messages are free.
+   */
+  messagesPerRequest: 20,
+  /** Billed requests one admitted connection costs: the room's Durable Object plus the address gate's. */
+  requestsPerConnect: 2,
+  /**
+   * THE main cap, per machine per UTC day, in billed Durable Object requests
+   * (incoming messages / messagesPerRequest + connections × requestsPerConnect).
+   * Free 2,000 ≈ 40,000 incoming messages: a phone open all day pinging every
+   * 25 s is ~3,500 messages, a busy day of chatting and mirrors ~20,000.
+   */
+  requestsPerDay: 2_000,
+  requestsPerDayPlus: 20_000,
   /**
    * Per address (IPv6 as its /64) and UTC day: how many DIFFERENT machine ids may
    * connect as a machine. A machine id is a free Ed25519 key, so without this one
@@ -121,6 +133,8 @@ export interface Quota {
   m2pMsgs?: number
   /** Phone → relay messages today = Durable Object requests the phones caused. */
   p2mMsgs?: number
+  /** Admitted connections today (Mac and phones); each is a billed request of its own. */
+  connects?: number
 }
 
 export const CLOSE = {
@@ -132,6 +146,7 @@ export const CLOSE = {
   protocol: 4400,
   /** The machine used its day's byte budget; back tomorrow (UTC). */
   quota: 4413,
+  /** Reused for "the relay's whole free allowance for today is nearly gone" (free machines only). */
   /** This relay only serves machines on its allowlist. */
   forbidden: 4403
 } as const
@@ -155,6 +170,14 @@ export class Room {
   private lastRefill: number
   private quota: Quota = { day: '', bytes: 0 }
   private savedMb = 0
+  /** Last whole percent of the request budget that was saved and announced. */
+  private savedPct = 0
+  /** Billed requests already handed to the host's relay-wide counter (see takeUnreported). */
+  private reportedRequests = 0
+  /** The UTC day the whole relay told free machines to stop (its daily allowance is nearly gone). */
+  private busyDay = ''
+  /** Messages per billed request; the host may override (LIMITS.messagesPerRequest). */
+  messagesPerRequest = LIMITS.messagesPerRequest
   /** The UTC day the machine was kicked for spending its budget, if any. */
   private quotaLockedDay = ''
   private entitlement: Entitlement | null = null
@@ -185,6 +208,25 @@ export class Room {
   get dailyLimit(): number {
     return this.tier === 'plus' ? LIMITS.bytesPerDayPlus : LIMITS.bytesPerDay
   }
+  /** Billed Durable Object requests this machine caused today. */
+  get requests(): number {
+    const q = this.quota
+    const msgs = (q.m2pMsgs ?? 0) + (q.p2mMsgs ?? 0)
+    return Math.ceil(msgs / Math.max(1, this.messagesPerRequest)) + (q.connects ?? 0) * LIMITS.requestsPerConnect
+  }
+  /** Today's request budget for this machine's tier. */
+  get requestLimit(): number {
+    return this.tier === 'plus' ? LIMITS.requestsPerDayPlus : LIMITS.requestsPerDay
+  }
+  /**
+   * The one number people see, in MB: "X MB of Y MB today". Enforcement is by
+   * requests and bytes; this shows whichever is further along, on the MB scale,
+   * so the bar fills up at the same moment the relay would stop.
+   */
+  get shownBytes(): number {
+    const byRequests = Math.floor((this.requests / this.requestLimit) * this.dailyLimit)
+    return Math.min(this.dailyLimit, Math.max(this.quota.bytes, byRequests))
+  }
   get currentEntitlement(): Entitlement | null {
     return this.entitlement ? { ...this.entitlement } : null
   }
@@ -197,7 +239,7 @@ export class Room {
   setEntitlement(e: Entitlement | null): void {
     this.entitlement = e ? { ...e } : null
     this.hooks.saveEntitlement?.(this.entitlement)
-    if (this.quotaLockedDay && this.quota.bytes < this.dailyLimit) this.quotaLockedDay = ''
+    if (this.quotaLockedDay && this.quota.bytes < this.dailyLimit && this.requests < this.requestLimit) this.quotaLockedDay = ''
     this.announceUsage()
   }
 
@@ -213,14 +255,45 @@ export class Room {
    * back in before midnight UTC.
    */
   clearQuota(): void {
-    this.quota = { day: utcDay(this.hooks.now()), bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0 }
+    this.quota = { day: utcDay(this.hooks.now()), bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0, connects: 0 }
     this.savedMb = 0
+    this.savedPct = 0
+    this.reportedRequests = 0
+    this.quotaLockedDay = ''
+  }
+
+  /**
+   * Requests not yet added to the relay-wide daily counter, once there are at
+   * least `min` of them (batched so reporting costs ~1% extra). The host adds
+   * the returned number to its counter.
+   */
+  takeUnreported(min: number): number {
+    const n = this.requests - this.reportedRequests
+    if (n < min) return 0
+    this.reportedRequests += n
+    return n
+  }
+
+  /**
+   * The relay's own daily allowance (Cloudflare's, shared by everyone) is nearly
+   * spent: free machines stop until 00:00 UTC so paid ones keep working.
+   */
+  setRelayBusy(day: string): void {
+    this.busyDay = day
+    if (this.isBusyForMe()) this.closeForQuota('the relay is full for today; back tomorrow (UTC)')
+  }
+
+  private isBusyForMe(): boolean {
+    return this.tier === 'free' && this.busyDay === utcDay(this.hooks.now())
   }
 
   restoreQuota(q: Quota | null | undefined): void {
     if (q && q.day === utcDay(this.hooks.now())) {
       this.quota = { ...q }
       this.savedMb = Math.floor(q.bytes / 1_000_000)
+      this.savedPct = Math.floor((this.requests * 100) / this.requestLimit)
+      // What was saved was already counted relay-wide (or lost with the instance; never twice).
+      this.reportedRequests = this.requests
     }
   }
 
@@ -329,6 +402,17 @@ export class Room {
       pending.socket.close(CLOSE.unauthorized, 'bad signature')
       return
     }
+    if (this.isBusyForMe()) {
+      pending.socket.close(CLOSE.quota, 'the relay is full for today; back tomorrow (UTC)')
+      return
+    }
+    // Counted only once the signature checks out: a stranger's attempts must not spend this machine's day.
+    this.noteConnect()
+    if (this.overDailyBudget(0)) {
+      pending.socket.close(CLOSE.quota, 'daily budget used up; back tomorrow (UTC)')
+      this.quotaLockedDay = utcDay(this.hooks.now())
+      return
+    }
     // A second Mac process (crashed one still lingering, or a restart) wins
     // over the old socket; the old one is told why.
     if (this.mac) this.mac.close(CLOSE.replaced, 'replaced by a newer connection')
@@ -378,12 +462,17 @@ export class Room {
       // phone shown a generic "offline" reads it as "Mac asleep" and the
       // person walks over to wake a Mac that is wide awake and locked out.
       if (this.quotaLockedDay === utcDay(this.hooks.now())) {
-        socket.send(JSON.stringify({ t: 'offline', reason: 'quota', tier: this.tier, limit: this.dailyLimit }))
+        socket.send(JSON.stringify({ t: 'offline', reason: 'quota', tier: this.tier, bytes: this.dailyLimit, limit: this.dailyLimit }))
         socket.close(CLOSE.quota, 'daily byte budget used up; back tomorrow (UTC)')
         return null
       }
       socket.send('{"t":"offline"}')
       socket.close(CLOSE.offline, 'machine offline')
+      return null
+    }
+    if (this.isBusyForMe()) {
+      socket.send(JSON.stringify({ t: 'offline', reason: 'quota', cause: 'relay-full', tier: this.tier }))
+      socket.close(CLOSE.quota, 'the relay is full for today; back tomorrow (UTC)')
       return null
     }
     // Before any cap is enforced: a cap that counts dead entries is a lockout.
@@ -399,6 +488,12 @@ export class Room {
         socket.close(CLOSE.tooMany, 'too many connections from this address')
         return null
       }
+    }
+    this.noteConnect()
+    if (this.overDailyBudget(0)) {
+      this.closeForQuota()
+      socket.close(CLOSE.quota, 'daily budget used up; back tomorrow (UTC)')
+      return null
     }
     const id = `c${this.nextClient++}`
     this.clients.set(id, { id, socket, address, lastSeen: this.hooks.now() })
@@ -464,8 +559,12 @@ export class Room {
     const frame = JSON.stringify({
       t: 'usage',
       day: this.quota.day,
-      bytes: this.quota.bytes,
+      // What the apps show ("X MB of Y MB"): the further-along of the two real budgets, in MB.
+      bytes: this.shownBytes,
       limit: this.dailyLimit,
+      dataBytes: this.quota.bytes,
+      requests: this.requests,
+      requestLimit: this.requestLimit,
       tier: this.tier,
       ...(this.entitlement && this.tier === 'plus' ? { until: this.entitlement.until } : {})
     })
@@ -493,31 +592,43 @@ export class Room {
     // number to watch for "how much DO are we using", split by side.
     const mk = dir === 'm2p' ? 'm2pMsgs' : 'p2mMsgs'
     this.quota[mk] = (this.quota[mk] ?? 0) + 1
+    this.checkpoint()
+    return true
+  }
+
+  /** Save and announce once per MB of data and once per 1% of the request budget. */
+  private checkpoint(): void {
     const mb = Math.floor(this.quota.bytes / 1_000_000)
-    if (mb > this.savedMb) {
-      this.savedMb = mb
+    const pct = Math.floor((this.requests * 100) / this.requestLimit)
+    if (mb > this.savedMb || pct > this.savedPct) {
+      this.savedMb = Math.max(this.savedMb, mb)
+      this.savedPct = Math.max(this.savedPct, pct)
       this.hooks.saveQuota?.(this.usage)
       this.announceUsage()
     }
-    return true
+  }
+
+  private noteConnect(): void {
+    this.overDailyBudget(0) // rolls the day over
+    this.quota.connects = (this.quota.connects ?? 0) + 1
+    this.checkpoint()
   }
 
   /** Rolls the day over first; true if this frame would exceed today's budget. */
   private overDailyBudget(bytes: number): boolean {
     const day = utcDay(this.hooks.now())
     if (this.quota.day !== day) {
-      this.quota = { day, bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0 }
+      this.quota = { day, bytes: 0, m2p: 0, p2m: 0, m2pMsgs: 0, p2mMsgs: 0, connects: 0 }
       this.savedMb = 0
+      this.savedPct = 0
+      this.reportedRequests = 0
     }
-    const msgs = (this.quota.m2pMsgs ?? 0) + (this.quota.p2mMsgs ?? 0)
-    const msgLimit = this.tier === 'plus' ? LIMITS.messagesPerDayPlus : LIMITS.messagesPerDay
-    return this.quota.bytes + bytes > this.dailyLimit || msgs >= msgLimit
+    return this.quota.bytes + bytes > this.dailyLimit || this.requests >= this.requestLimit
   }
 
   /** Everyone is told the same thing; the Mac's reconnects fail the same way until tomorrow. */
-  private closeForQuota(): void {
+  private closeForQuota(reason = 'daily budget used up; back tomorrow (UTC)'): void {
     this.quotaLockedDay = utcDay(this.hooks.now())
-    const reason = 'daily byte budget used up; back tomorrow (UTC)'
     this.hooks.log?.(`${this.machineId.slice(0, 8)} ${reason}`)
     for (const c of this.clients.values()) c.socket.close(CLOSE.quota, reason)
     this.clients.clear()
@@ -596,6 +707,19 @@ export function gateAdmit(
     list.push(machineId)
   }
   return { state: st, verdict: 'ok' }
+}
+
+/** Free machines are stopped at this share of the account's daily request allowance; paid ones use the rest. */
+export const FREE_CUTOFF = 0.8
+
+/** Is the relay full for free machines today? */
+export function budgetState(st: { day: string; requests: number }, budget: number): { day: string; requests: number; budget: number; busy: boolean } {
+  return { ...st, budget, busy: st.requests >= budget * FREE_CUTOFF }
+}
+
+export function nextUtcMidnight(ms: number): number {
+  const d = new Date(ms)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
 }
 
 /** YYYY-MM-DD in UTC. */

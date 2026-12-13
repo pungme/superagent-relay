@@ -62,7 +62,7 @@ beforeAll(() => {
 })
 
 // Ahead of the openssl-made certs' validFrom (whole seconds, created after module load).
-const NOW = Date.now()
+const NOW = Date.now() + 10_000
 let TOKEN = ''
 beforeAll(async () => {
   TOKEN = await appAccountTokenFor('ab'.repeat(32))

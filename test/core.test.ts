@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { generateKeyPairSync, sign, createPublicKey, verify as edVerify, randomBytes } from 'node:crypto'
-import { parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
+import { budgetState, nextUtcMidnight, FREE_CUTOFF, parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
 
 class FakeSocket implements Socket {
   sent: string[] = []
@@ -445,10 +445,10 @@ describe('abuse limits', () => {
     now += 1000
     room.clientFrame(id, 'a')
     expect(room.usage.p2mMsgs).toBe(LIMITS.messageBurst + 1)
-    // Daily: a free machine is cut off at the message budget even with few bytes.
+    // Daily: a free machine is cut off at the request budget even with few bytes.
     const r = new Room(machineId, machineIdToKey(machineId)!, hooks)
     const m = new FakeSocket()
-    r.restoreQuota({ day: utcDay(now), bytes: 10, m2pMsgs: 0, p2mMsgs: LIMITS.messagesPerDay })
+    r.restoreQuota({ day: utcDay(now), bytes: 10, m2pMsgs: 0, p2mMsgs: LIMITS.requestsPerDay * LIMITS.messagesPerRequest })
     r.adoptMachine(m)
     r.adoptClient('c1', new FakeSocket())
     r.clientFrame('c1', 'a')
@@ -516,5 +516,121 @@ describe('address gate', () => {
     expect(safeEqual('abc', 'abc')).toBe(true)
     expect(safeEqual('abc', 'abd')).toBe(false)
     expect(safeEqual('abc', 'abcd')).toBe(false)
+  })
+})
+
+describe('request caps (what Cloudflare actually bills)', () => {
+  it('counts billed requests: incoming messages / 20 plus each admitted connection', async () => {
+    const { room } = await authedRoom() // the Mac's auth = 1 connection
+    expect(room.requests).toBe(LIMITS.requestsPerConnect)
+    const phone = new FakeSocket()
+    const id = room.clientConnected(phone)! // + 1 connection
+    for (let i = 0; i < 40; i++) {
+      room.clientFrame(id, 'x')
+      now += 20 // stay under the per-second rate
+    }
+    expect(room.requests).toBe(2 * LIMITS.requestsPerConnect + Math.ceil(40 / LIMITS.messagesPerRequest))
+    room.messagesPerRequest = 1 // the careful setting
+    expect(room.requests).toBe(2 * LIMITS.requestsPerConnect + 40)
+  })
+
+  it('a stranger failing the challenge costs the machine nothing', async () => {
+    const room = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    for (let i = 0; i < 5; i++) {
+      const s = new FakeSocket()
+      room.machineConnected(s)
+      await room.machineFrame(s, JSON.stringify({ t: 'auth', sig: b64(new Uint8Array(64)) }))
+    }
+    expect(room.requests).toBe(0)
+  })
+
+  it('stops a machine at its request budget, and refuses its Mac and phones until tomorrow', async () => {
+    const { room, mac } = await authedRoom()
+    room.restoreQuota({ ...room.usage, p2mMsgs: LIMITS.requestsPerDay * LIMITS.messagesPerRequest })
+    const phone = new FakeSocket()
+    expect(room.clientConnected(phone)).toBeNull()
+    expect(phone.closed?.code).toBe(CLOSE.quota)
+    expect(mac.closed?.code).toBe(CLOSE.quota)
+    now += 86_400_000
+    const { room: r2 } = await authedRoom()
+    expect(r2.hasMachine).toBe(true)
+  })
+
+  it('Plus gets ten times the requests', () => {
+    const r = new Room(machineId, machineIdToKey(machineId)!, hooks)
+    expect(r.requestLimit).toBe(LIMITS.requestsPerDay)
+    r.setEntitlement({ tier: 'plus', until: now + 1e9, source: 'manual' })
+    expect(r.requestLimit).toBe(LIMITS.requestsPerDayPlus)
+  })
+
+  it('shows ONE number in MB: whichever budget is further along, on the MB scale', async () => {
+    const { room, mac } = await authedRoom()
+    // Half the requests, almost no data → the bar is half full: 250 of 500 MB.
+    room.restoreQuota({ ...room.usage, bytes: 1_000, m2pMsgs: (LIMITS.requestsPerDay / 2 - LIMITS.requestsPerConnect) * LIMITS.messagesPerRequest })
+    expect(room.shownBytes).toBe(LIMITS.bytesPerDay / 2)
+    // Lots of data, few requests → the real bytes show.
+    room.restoreQuota({ ...room.usage, bytes: 400_000_000, m2pMsgs: 0 })
+    expect(room.shownBytes).toBe(400_000_000)
+    // The usage frame carries it as bytes/limit (what both apps already draw), plus the raw numbers.
+    room.clientConnected(new FakeSocket())
+    const u = mac.sent.map((t) => JSON.parse(t)).filter((f) => f.t === 'usage').at(-1)
+    expect(u).toMatchObject({ bytes: 400_000_000, limit: LIMITS.bytesPerDay, dataBytes: 400_000_000, requestLimit: LIMITS.requestsPerDay })
+    expect(typeof u.requests).toBe('number')
+  })
+
+  it('announces and saves at each 1% of the request budget, not per message', async () => {
+    const saved: unknown[] = []
+    const room = new Room(machineId, machineIdToKey(machineId)!, { ...hooks, saveQuota: (q) => saved.push(q) })
+    const mac = new FakeSocket()
+    room.adoptMachine(mac)
+    room.adoptClient('c1', new FakeSocket())
+    const perPct = (LIMITS.requestsPerDay / 100) * LIMITS.messagesPerRequest
+    for (let i = 0; i < perPct * 3; i++) {
+      room.clientFrame('c1', 'x')
+      now += 20
+    }
+    expect(saved.length).toBeGreaterThanOrEqual(3)
+    expect(saved.length).toBeLessThanOrEqual(4)
+  })
+})
+
+describe('relay-wide daily safety', () => {
+  it('hands requests to the relay-wide counter in batches, never twice', async () => {
+    const { room } = await authedRoom()
+    expect(room.takeUnreported(100)).toBe(0) // too few yet
+    room.restoreQuota({ ...room.usage, p2mMsgs: 150 * LIMITS.messagesPerRequest })
+    const first = room.takeUnreported(100)
+    expect(first).toBe(0) // restored counts were already reported by the instance that saved them
+    room.adoptClient('c9', new FakeSocket())
+    for (let i = 0; i < 100 * LIMITS.messagesPerRequest; i++) {
+      room.clientFrame('c9', 'x')
+      now += 20
+    }
+    expect(room.takeUnreported(100)).toBe(100)
+    expect(room.takeUnreported(1)).toBe(0)
+  })
+
+  it('stops FREE machines at 80% of the account allowance; paid ones keep going', async () => {
+    expect(budgetState({ day: 'd', requests: 79_999 }, 100_000).busy).toBe(false)
+    expect(budgetState({ day: 'd', requests: 100_000 * FREE_CUTOFF }, 100_000).busy).toBe(true)
+
+    const { room: free, mac } = await authedRoom()
+    free.setRelayBusy(utcDay(now))
+    expect(mac.closed?.code).toBe(CLOSE.quota)
+    const phone = new FakeSocket()
+    expect(free.clientConnected(phone)).toBeNull()
+    expect(phone.closed?.code).toBe(CLOSE.quota)
+
+    const { room: paid, mac: paidMac } = await authedRoom()
+    paid.setEntitlement({ tier: 'plus', until: now + 1e9, source: 'manual' })
+    paid.setRelayBusy(utcDay(now))
+    expect(paidMac.closed).toBeNull()
+    expect(paid.clientConnected(new FakeSocket())).not.toBeNull()
+
+    // A new day is a new allowance.
+    now = nextUtcMidnight(now) + 1000
+    const { room: tomorrow } = await authedRoom()
+    tomorrow.setRelayBusy(utcDay(now - 86_400_000))
+    expect(tomorrow.hasMachine).toBe(true)
   })
 })

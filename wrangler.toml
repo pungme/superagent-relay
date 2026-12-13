@@ -22,9 +22,17 @@ new_sqlite_classes = ["MachineRoom"]
 tag = "v2"
 new_sqlite_classes = ["AddressGate"]
 
+[[durable_objects.bindings]]
+name = "BUDGET"
+class_name = "RelayBudget"
+
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["PlusIndex"]
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["RelayBudget"]
 
 # Secrets (set with `wrangler secret put`): APNS_KEY (the .p8 PEM), APNS_KEY_ID,
 # APNS_TEAM_ID, APNS_BUNDLE_ID. Without them the relay still relays; only push

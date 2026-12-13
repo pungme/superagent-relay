@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import { Room, route, machineIdToKey, isAllowed, CLOSE, type Socket, type RoomHooks, type Quota, type Entitlement } from './core'
-import { parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, LIMITS, type GateState } from './core'
+import { parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, budgetState, nextUtcMidnight, LIMITS, type GateState } from './core'
 import { makePusherWith, readPushConfig } from './push'
 import { createPlusHandler, type PlusConfig } from './plus/server'
 import type { Store } from './plus/store'
@@ -34,6 +34,12 @@ export interface Env {
   APNS_KEY_ID?: string
   APNS_TEAM_ID?: string
   APNS_BUNDLE_ID?: string
+  /** Relay-wide daily counter of billed requests (see RelayBudget). Optional so an older deployment keeps working. */
+  BUDGET?: DurableObjectNamespace<RelayBudget>
+  /** The account's daily Durable Object request allowance (Cloudflare free plan: 100000). */
+  RELAY_DAILY_REQUEST_BUDGET?: string
+  /** Incoming WebSocket messages per billed request (Cloudflare documents 20; set 1 to be maximally careful). */
+  RELAY_MESSAGES_PER_REQUEST?: string
   /** Optional: only these machine ids (or ≥8-char prefixes) may use this relay. */
   RELAY_ALLOWED_MACHINES?: string
   /**
@@ -94,9 +100,44 @@ export default {
         return new Response(`refused: ${verdict}`, { status: 429, headers: { 'retry-after': '3600' } })
       }
     }
+    // The whole relay's day: when the shared allowance is nearly gone the room
+    // turns FREE machines away (paid ones keep working until Cloudflare's own limit).
+    const busy = await relayBusyDay(env)
+    const forward = busy ? new Request(request, { headers: withHeader(request.headers, 'x-relay-busy', busy) }) : request
     const id = env.ROOMS.idFromName(target.machineId)
-    return env.ROOMS.get(id).fetch(request)
+    return env.ROOMS.get(id).fetch(forward)
   }
+}
+
+function withHeader(h: Headers, k: string, v: string): Headers {
+  const out = new Headers(h)
+  out.set(k, v)
+  return out
+}
+
+function dailyRequestBudget(env: Env): number {
+  const n = Number(env.RELAY_DAILY_REQUEST_BUDGET)
+  return Number.isFinite(n) && n > 0 ? n : 100_000
+}
+
+/**
+ * The UTC day the relay is "full for free machines", or ''. Read through the
+ * Cache API for a minute at a time, so checking it costs no Durable Object
+ * request on almost every connection.
+ */
+async function relayBusyDay(env: Env): Promise<string> {
+  if (!env.BUDGET) return ''
+  const key = new Request('https://relay.internal/budget-state')
+  const cache = (globalThis as unknown as { caches?: { default: Cache } }).caches?.default
+  const hit = await cache?.match(key)
+  let state: { day: string; busy: boolean }
+  if (hit) state = await hit.json()
+  else {
+    const stub = env.BUDGET.get(env.BUDGET.idFromName('global'))
+    state = await (await stub.fetch(`https://budget.internal/state?budget=${dailyRequestBudget(env)}`)).json()
+    await cache?.put(key, new Response(JSON.stringify(state), { headers: { 'cache-control': 'max-age=60' } }))
+  }
+  return state.busy ? state.day : ''
 }
 
 /** The Plus checker for one request: Apple/Stripe checks here, the grant goes straight to the machine's room. */
@@ -163,6 +204,30 @@ export class MachineRoom extends DurableObject<Env> {
   private machineId = ''
   private quotaLoaded = false
 
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    // The Mac's keepalive is answered by Cloudflare without waking this object:
+    // an idle Mac then costs no requests at all (it used to be ~3,500 a day).
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"ping"}', '{"t":"pong"}'))
+  }
+
+  /** Adds this room's new requests to the relay-wide counter, in batches; obeys "full". */
+  private report(room: Room, min = 100): void {
+    const n = room.takeUnreported(min)
+    if (!n || !this.env.BUDGET) return
+    const stub = this.env.BUDGET.get(this.env.BUDGET.idFromName('global'))
+    const budget = dailyRequestBudget(this.env)
+    this.ctx.waitUntil(
+      stub
+        .fetch(`https://budget.internal/add?n=${n}&budget=${budget}`, { method: 'POST' })
+        .then((r) => r.json() as Promise<{ day: string; busy: boolean }>)
+        .then((s) => {
+          if (s.busy) room.setRelayBusy(s.day)
+        })
+        .catch(() => {})
+    )
+  }
+
   /**
    * The machine this object serves. The object is created by
    * idFromName(machineId), so the name survives every eviction — a fresh
@@ -193,6 +258,8 @@ export class MachineRoom extends DurableObject<Env> {
       saveEntitlement: (e) => void (e ? this.ctx.storage.put('entitlement', e) : this.ctx.storage.delete('entitlement'))
     }
     this.room = new Room(machineId, key, hooks)
+    const ratio = Number(env.RELAY_MESSAGES_PER_REQUEST)
+    if (Number.isFinite(ratio) && ratio >= 1) this.room.messagesPerRequest = ratio
     // Sockets that outlived the object (hibernation) re-attach to the fresh
     // Room from their attachments — the machine without a new challenge, since
     // it was recorded as authenticated when it passed the first one.
@@ -245,6 +312,8 @@ export class MachineRoom extends DurableObject<Env> {
     const room = this.ensureRoom(target.machineId)
     if (!room) return new Response('bad machine id', { status: 400 })
     await this.hydrate(room)
+    const busy = request.headers.get('x-relay-busy')
+    if (busy) room.setRelayBusy(busy)
     const address = request.headers.get('CF-Connecting-IP') ?? undefined
 
     const pair = new WebSocketPair()
@@ -260,6 +329,7 @@ export class MachineRoom extends DurableObject<Env> {
       const id = room.clientConnected(sock, address)
       if (id) server.serializeAttachment({ role: 'client', clientId: id, address } satisfies Attachment)
     }
+    this.report(room)
     return new Response(null, { status: 101, webSocket: client })
   }
 
@@ -283,6 +353,7 @@ export class MachineRoom extends DurableObject<Env> {
         ws.serializeAttachment({ role: 'machine', authed: true } satisfies Attachment)
       }
     } else if (att.clientId) room.clientFrame(att.clientId, text, wireBytes)
+    this.report(room)
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
@@ -316,7 +387,34 @@ export class AddressGate extends DurableObject<Env> {
     const prev = (await this.ctx.storage.get<GateState>('gate')) ?? null
     const { state, verdict } = gateAdmit(prev, role, q.get('m') ?? '', Date.now(), Number.isFinite(max) && max > 0 ? max : LIMITS.machinesPerAddressPerDay)
     await this.ctx.storage.put('gate', state)
+    // Forget an address a full day after it was last seen: storage stays bounded
+    // by the addresses active today, not every address that ever connected.
+    if (prev?.day !== state.day) await this.ctx.storage.setAlarm(nextUtcMidnight(Date.now()) + 86_400_000)
     return new Response(verdict)
+  }
+
+  async alarm(): Promise<void> {
+    await this.ctx.storage.deleteAll()
+  }
+}
+
+/**
+ * The relay-wide count of billed requests today. Rooms add to it in batches of
+ * ~100 (1% overhead); the worker reads it through a one-minute cache.
+ */
+export class RelayBudget extends DurableObject<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url)
+    const budget = Number(url.searchParams.get('budget')) || 100_000
+    const day = new Date().toISOString().slice(0, 10)
+    let st = (await this.ctx.storage.get<{ day: string; requests: number }>('day')) ?? { day, requests: 0 }
+    if (st.day !== day) st = { day, requests: 0 }
+    if (url.pathname === '/add') {
+      const n = Number(url.searchParams.get('n'))
+      if (Number.isFinite(n) && n > 0) st.requests += n
+      await this.ctx.storage.put('day', st)
+    }
+    return Response.json(budgetState(st, budget))
   }
 }
 
