@@ -1,0 +1,26 @@
+app = "superagent-plus"
+primary_region = "fra"
+
+[build]
+  dockerfile = "../../../Dockerfile.plus"
+
+[env]
+  RELAY_URL = "https://superagent-relay.superagent-relay.workers.dev"
+  APPLE_BUNDLE_ID = "dev.pungme.superagent.ios"
+  PLUS_PRODUCT_IDS = "dev.pungme.superagent.plus.monthly"
+  APPLE_ALLOW_SANDBOX = "1"
+  PORT = "8788"
+
+[http_service]
+  internal_port = 8788
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+  [[http_service.checks]]
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+
+[[mounts]]
+  source = "plus_data"
+  destination = "/data"

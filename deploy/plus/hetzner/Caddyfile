@@ -1,0 +1,8 @@
+{$PLUS_HOST} {
+	# Only the four routes the verifier serves; everything else is a 404 at the edge.
+	@ok path /healthz /apple/transaction /apple/notifications /stripe/webhook /stripe/checkout
+	handle @ok {
+		reverse_proxy plus:8788
+	}
+	respond 404
+}

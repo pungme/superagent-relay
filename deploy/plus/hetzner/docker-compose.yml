@@ -1,0 +1,20 @@
+# Plus verifier + Caddy (automatic HTTPS). Run from this folder on the server: `docker compose up -d --build`.
+services:
+  plus:
+    build:
+      context: ../../..
+      dockerfile: Dockerfile.plus
+    restart: unless-stopped
+    env_file: plus.env
+    volumes: ["plus-data:/data"]
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      PLUS_HOST: ${PLUS_HOST:?set PLUS_HOST, e.g. plus.superagent.computer}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
+    depends_on: [plus]
+volumes:
+  plus-data:
+  caddy-data:

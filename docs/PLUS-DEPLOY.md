@@ -43,3 +43,13 @@ docker run -d --name superagent-plus --restart unless-stopped -p 8788:8788 \
   `/stripe/checkout`, which creates an unpaid Checkout session). Put Caddy/Cloudflare in front for basic limits.
 - Verified only against a test certificate chain, never a real Apple-signed transaction: the first sandbox
   purchase is the real test.
+
+## One-command deploys (ready, not run)
+- Hetzner (recommended): `deploy/plus/hetzner/deploy.sh <ssh-host> <plus-hostname>` (Caddy gives HTTPS, only the 5 routes are exposed).
+- Fly.io: `RELAY_ADMIN_TOKEN=… deploy/plus/fly/deploy.sh` → `https://superagent-plus.fly.dev`.
+
+## After the verifier is live (app side)
+1. `PlusVerifierURL` in superagent-ios/project.yml = the https base URL (e.g. `https://plus.superagent.computer`).
+2. Relay deployed with `RELAY_ADMIN_TOKEN` (`wrangler secret put` then `npm run worker:deploy`).
+3. App Store Connect → Server Notifications URL = `<base>/apple/notifications` (V2).
+4. New iOS TestFlight build; sandbox-buy to prove it; then submit the version with the subscription for review.
