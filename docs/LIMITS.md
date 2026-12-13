@@ -30,7 +30,7 @@ under 1 KB. Per active address: the gate's list, ~2 KB, deleted a day after the 
 for the whole relay. 5 GB covers millions of machines; no per-machine storage cap is needed.
 
 ## In people (estimates)
-- Phone open in the foreground pings every 25 s: ~3,500 messages/hour-day ≈ 175 requests if open all day.
+- Phone open in the foreground pings every 25 s: ~3,500 messages ≈ 175 requests if it stays open all day.
 - A typical day (phone open 1–2 h, a few chats, ~20 connections): ~300 requests.
 - 80,000 requests for free machines ≈ **~270 typical people a day** at 20:1; if Free bills every message (1:1),
   **~15** — check the Cloudflare dashboard's Durable Object requests after a day and set `RELAY_MESSAGES_PER_REQUEST`.
