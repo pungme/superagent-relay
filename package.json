@@ -13,7 +13,8 @@
     "smoke": "node test/live.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json",
     "worker:dev": "wrangler dev",
-    "worker:deploy": "wrangler deploy"
+    "worker:deploy": "wrangler deploy",
+    "plus:start": "node dist/plus-node.js"
   },
   "dependencies": {
     "ws": "^8.18.0"
