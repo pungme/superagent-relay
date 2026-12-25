@@ -16,6 +16,11 @@ set `RELAY_MESSAGES_PER_REQUEST=1` to count every message as a request). Outgoin
 The apps show one number, in MB ("X MB of Y MB today"): whichever of the two budgets is further along, put on the MB
 scale (`usage.bytes` / `usage.limit`). Raw numbers ride along in the same frame (`dataBytes`, `requests`, `requestLimit`).
 
+A machine that is shut out for the day is marked (`locked` in its saved counters: `budget` or `relay-full`), so its phone
+hears "limit reached" (`{"t":"offline","reason":"quota"}`, 4413) and not "offline", also after the relay restarts. The
+mark goes when the Mac is let in again, a plan is bought, the count is cleared, or the day turns. The Node host
+(`src/node.ts`) saves nothing: a restart there starts the day over.
+
 ## Whole relay, per UTC day
 `RelayBudget` Durable Object counts billed requests from every room (batched per 100). At 80% of
 `RELAY_DAILY_REQUEST_BUDGET` (default 100,000) FREE machines are closed and refused until 00:00 UTC; Plus machines keep

@@ -287,8 +287,9 @@ export class MachineRoom extends DurableObject<Env> {
   private async hydrate(room: Room): Promise<void> {
     if (this.quotaLoaded) return
     this.quotaLoaded = true
-    room.restoreQuota((await this.ctx.storage.get<Quota>('quota')) ?? null)
+    // The plan first: how much of the day is used is measured against it.
     room.restoreEntitlement((await this.ctx.storage.get<Entitlement>('entitlement')) ?? null)
+    room.restoreQuota((await this.ctx.storage.get<Quota>('quota')) ?? null)
   }
 
   async fetch(request: Request): Promise<Response> {

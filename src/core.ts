@@ -135,7 +135,15 @@ export interface Quota {
   p2mMsgs?: number
   /** Admitted connections today (Mac and phones); each is a billed request of its own. */
   connects?: number
+  /**
+   * Set while the machine is shut out for the rest of the day, and why: its own budget, or the whole
+   * relay's. Kept with the count, so a restarted relay still tells a phone the true reason: the count
+   * alone cannot, as the frame that would have gone over the data limit is never counted.
+   */
+  locked?: 'budget' | 'relay-full'
 }
+
+const RELAY_FULL = 'the relay is full for today; back tomorrow (UTC)'
 
 export const CLOSE = {
   offline: 4404,
@@ -178,8 +186,6 @@ export class Room {
   private busyDay = ''
   /** Messages per billed request; the host may override (LIMITS.messagesPerRequest). */
   messagesPerRequest = LIMITS.messagesPerRequest
-  /** The UTC day the machine was kicked for spending its budget, if any. */
-  private quotaLockedDay = ''
   private entitlement: Entitlement | null = null
 
   constructor(
@@ -239,7 +245,7 @@ export class Room {
   setEntitlement(e: Entitlement | null): void {
     this.entitlement = e ? { ...e } : null
     this.hooks.saveEntitlement?.(this.entitlement)
-    if (this.quotaLockedDay && this.quota.bytes < this.dailyLimit && this.requests < this.requestLimit) this.quotaLockedDay = ''
+    if (this.quota.bytes < this.dailyLimit && this.requests < this.requestLimit) this.setLocked(undefined)
     this.announceUsage()
   }
 
@@ -259,7 +265,6 @@ export class Room {
     this.savedMb = 0
     this.savedPct = 0
     this.reportedRequests = 0
-    this.quotaLockedDay = ''
   }
 
   /**
@@ -280,7 +285,7 @@ export class Room {
    */
   setRelayBusy(day: string): void {
     this.busyDay = day
-    if (this.isBusyForMe()) this.closeForQuota('the relay is full for today; back tomorrow (UTC)')
+    if (this.isBusyForMe()) this.closeForQuota(RELAY_FULL, 'relay-full')
   }
 
   private isBusyForMe(): boolean {
@@ -403,16 +408,17 @@ export class Room {
       return
     }
     if (this.isBusyForMe()) {
-      pending.socket.close(CLOSE.quota, 'the relay is full for today; back tomorrow (UTC)')
+      pending.socket.close(CLOSE.quota, RELAY_FULL)
       return
     }
     // Counted only once the signature checks out: a stranger's attempts must not spend this machine's day.
     this.noteConnect()
     if (this.overDailyBudget(0)) {
       pending.socket.close(CLOSE.quota, 'daily budget used up; back tomorrow (UTC)')
-      this.quotaLockedDay = utcDay(this.hooks.now())
+      this.setLocked('budget')
       return
     }
+    this.setLocked(undefined) // back in: from here on, a Mac that is gone is just gone
     // A second Mac process (crashed one still lingering, or a restart) wins
     // over the old socket; the old one is told why.
     if (this.mac) this.mac.close(CLOSE.replaced, 'replaced by a newer connection')
@@ -461,7 +467,9 @@ export class Room {
       // If the machine is absent because it used today's budget, say so — a
       // phone shown a generic "offline" reads it as "Mac asleep" and the
       // person walks over to wake a Mac that is wide awake and locked out.
-      if (this.quotaLockedDay === utcDay(this.hooks.now())) {
+      const over = this.overDailyBudget(0) // rolls the day over: yesterday's lock is gone
+      if (this.quota.locked === 'relay-full') return this.refuseRelayFull(socket)
+      if (this.quota.locked || over) {
         socket.send(JSON.stringify({ t: 'offline', reason: 'quota', tier: this.tier, bytes: this.dailyLimit, limit: this.dailyLimit }))
         socket.close(CLOSE.quota, 'daily byte budget used up; back tomorrow (UTC)')
         return null
@@ -470,11 +478,7 @@ export class Room {
       socket.close(CLOSE.offline, 'machine offline')
       return null
     }
-    if (this.isBusyForMe()) {
-      socket.send(JSON.stringify({ t: 'offline', reason: 'quota', cause: 'relay-full', tier: this.tier }))
-      socket.close(CLOSE.quota, 'the relay is full for today; back tomorrow (UTC)')
-      return null
-    }
+    if (this.isBusyForMe()) return this.refuseRelayFull(socket)
     // Before any cap is enforced: a cap that counts dead entries is a lockout.
     this.sweepStaleClients()
     if (this.clients.size >= LIMITS.maxClients) {
@@ -500,6 +504,12 @@ export class Room {
     this.mac.send(JSON.stringify({ t: 'open', c: id }))
     this.announceUsage()
     return id
+  }
+
+  private refuseRelayFull(socket: Socket): null {
+    socket.send(JSON.stringify({ t: 'offline', reason: 'quota', cause: 'relay-full', tier: this.tier }))
+    socket.close(CLOSE.quota, RELAY_FULL)
+    return null
   }
 
   clientFrame(id: string, text: string, wireBytes: number = byteLength(text)): void {
@@ -626,9 +636,17 @@ export class Room {
     return this.quota.bytes + bytes > this.dailyLimit || this.requests >= this.requestLimit
   }
 
+  /** Mark (or unmark) today as closed for this machine. Written only when it changes. */
+  private setLocked(why: Quota['locked']): void {
+    this.overDailyBudget(0) // the mark belongs to today
+    if (this.quota.locked === why) return
+    this.quota.locked = why
+    this.hooks.saveQuota?.(this.usage)
+  }
+
   /** Everyone is told the same thing; the Mac's reconnects fail the same way until tomorrow. */
-  private closeForQuota(reason = 'daily budget used up; back tomorrow (UTC)'): void {
-    this.quotaLockedDay = utcDay(this.hooks.now())
+  private closeForQuota(reason = 'daily budget used up; back tomorrow (UTC)', why: Quota['locked'] = 'budget'): void {
+    this.setLocked(why)
     this.hooks.log?.(`${this.machineId.slice(0, 8)} ${reason}`)
     for (const c of this.clients.values()) c.socket.close(CLOSE.quota, reason)
     this.clients.clear()

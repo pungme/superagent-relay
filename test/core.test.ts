@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { generateKeyPairSync, sign, createPublicKey, verify as edVerify, randomBytes } from 'node:crypto'
-import { budgetState, nextUtcMidnight, FREE_CUTOFF, parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Socket } from '../src/core.js'
+import { budgetState, nextUtcMidnight, FREE_CUTOFF, parseEntitlement, byteLength, safeEqual, addressKey, gateAdmit, Room, b64, unb64, route, machineIdToKey, isAllowed, utcDay, CLOSE, LIMITS, type Quota, type Entitlement, type Socket } from '../src/core.js'
 
 class FakeSocket implements Socket {
   sent: string[] = []
@@ -632,5 +632,124 @@ describe('relay-wide daily safety', () => {
     const { room: tomorrow } = await authedRoom()
     tomorrow.setRelayBusy(utcDay(now - 86_400_000))
     expect(tomorrow.hasMachine).toBe(true)
+  })
+})
+
+describe('a phone hears the true reason (B7, 2026-12-25)', () => {
+  beforeEach(() => {
+    now = 1_000_000
+  })
+
+  /** The host's storage, as the worker keeps it, and rooms that come and go around it. */
+  function host() {
+    const disk: { quota?: string; entitlement?: Entitlement | null } = {}
+    const count = { writes: 0 }
+    const start = (): Room => {
+      const room = new Room(machineId, machineIdToKey(machineId)!, {
+        ...hooks,
+        saveQuota: (q) => {
+          count.writes++
+          disk.quota = JSON.stringify(q)
+        },
+        saveEntitlement: (e) => (disk.entitlement = e)
+      })
+      room.restoreEntitlement(disk.entitlement)
+      room.restoreQuota(disk.quota ? (JSON.parse(disk.quota) as Quota) : null)
+      return room
+    }
+    return { disk, count, start }
+  }
+  async function signIn(room: Room): Promise<FakeSocket> {
+    const mac = new FakeSocket()
+    room.machineConnected(mac)
+    const sig = sign(null, Buffer.from(unb64(mac.last().nonce as string)), privateKey)
+    await room.machineFrame(mac, JSON.stringify({ t: 'auth', sig: b64(new Uint8Array(sig)) }))
+    return mac
+  }
+  function ring(room: Room): { code?: number; frame: Record<string, unknown> } {
+    const phone = new FakeSocket()
+    room.clientConnected(phone)
+    return { code: phone.closed?.code, frame: phone.traffic.length ? phone.last() : {} }
+  }
+  /** The Mac sends the frame that would go over the day's data. */
+  async function spendTheDay(room: Room): Promise<void> {
+    room.restoreQuota({ day: utcDay(now), bytes: LIMITS.bytesPerDay - 5 })
+    const mac = await signIn(room)
+    await room.machineFrame(mac, 'x'.repeat(10))
+    expect(mac.closed?.code).toBe(CLOSE.quota)
+  }
+  const LIMIT_REACHED = { code: CLOSE.quota, frame: { t: 'offline', reason: 'quota', tier: 'free', limit: LIMITS.bytesPerDay } }
+  const ASLEEP = { code: CLOSE.offline, frame: { t: 'offline' } }
+
+  it('data limit: still "limit reached" after the relay restarts, until midnight UTC', async () => {
+    const { disk, start } = host()
+    const room = start()
+    await spendTheDay(room)
+    expect(ring(room)).toMatchObject(LIMIT_REACHED)
+    expect(ring(start())).toMatchObject(LIMIT_REACHED)
+    // The kept count alone cannot tell: the frame that went over the limit was never counted.
+    expect((JSON.parse(disk.quota!) as Quota).bytes).toBeLessThan(LIMITS.bytesPerDay)
+    expect(ring(start())).toMatchObject(LIMIT_REACHED)
+    now += 86_400_000
+    expect(ring(start())).toEqual(ASLEEP)
+  })
+
+  it('request limit: also when what was saved comes from a relay that kept no mark', () => {
+    const { disk, start } = host()
+    disk.quota = JSON.stringify({ day: utcDay(now), bytes: 10, p2mMsgs: LIMITS.requestsPerDay * LIMITS.messagesPerRequest })
+    expect(ring(start())).toMatchObject(LIMIT_REACHED)
+  })
+
+  it('the relay itself full: says so, before and after a restart', async () => {
+    const { start } = host()
+    const room = start()
+    await signIn(room)
+    room.setRelayBusy(utcDay(now))
+    const full = { code: CLOSE.quota, frame: { t: 'offline', reason: 'quota', cause: 'relay-full', tier: 'free' } }
+    expect(ring(room)).toEqual(full)
+    expect(ring(start())).toEqual(full)
+  })
+
+  it('a Mac let back in and then asleep is offline, not at its limit', async () => {
+    const { start } = host()
+    const room = start()
+    await spendTheDay(room)
+    // Under the limit by a hair, so its next sign-in is accepted.
+    const back = await signIn(room)
+    expect(back.last()).toEqual({ t: 'ok' })
+    room.machineClosed(back)
+    expect(ring(room)).toEqual(ASLEEP)
+    expect(ring(start())).toEqual(ASLEEP)
+  })
+
+  it.each([
+    ['a plan bought', (r: Room) => r.setEntitlement({ tier: 'plus', until: now + 86_400_000, source: 'apple' })],
+    // The worker deletes what it stored, then this.
+    ['the count cleared', (r: Room, disk: { quota?: string }) => (delete disk.quota, r.clearQuota())]
+  ])('%s opens it, across a restart too', async (_n, open) => {
+    const { disk, start } = host()
+    const room = start()
+    await spendTheDay(room)
+    const again = start()
+    open(again, disk)
+    expect(ring(again)).toEqual(ASLEEP)
+    expect(ring(start())).toEqual(ASLEEP)
+  })
+
+  it('a Mac that is only asleep stays "offline" after a restart', async () => {
+    const { start } = host()
+    const room = start()
+    room.machineClosed(await signIn(room))
+    expect(ring(start())).toEqual(ASLEEP)
+  })
+
+  it('writes the mark once, not for every phone that asks', async () => {
+    const { count, start } = host()
+    const room = start()
+    for (let i = 0; i < 20; i++) {
+      room.setRelayBusy(utcDay(now))
+      ring(room)
+    }
+    expect(count.writes).toBe(1)
   })
 })
