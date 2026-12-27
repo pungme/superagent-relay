@@ -1,0 +1,48 @@
+# Manual deploy of the separate website download click counter Worker.
+# Never modifies or redeploys the phone relay (superagent-relay).
+# Uses the existing repo secret CLOUDFLARE_API_TOKEN ("Edit Cloudflare Workers").
+name: Deploy website downloads counter
+on:
+  workflow_dispatch:
+concurrency: deploy-downloads
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      COUNTER_HTTP: https://superagent-downloads.superagent-relay.workers.dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Secret present
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::Repo secret CLOUDFLARE_API_TOKEN is missing"; exit 1; }
+      - run: npm ci
+      - name: Typecheck counter worker
+        run: npx tsc -p website-downloads/tsconfig.json
+      - name: Verify Cloudflare account
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler whoami
+      - name: Deploy separate counter worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --config website-downloads/wrangler.toml
+      - name: Live check — read-only counter endpoints and origin guard
+        run: |
+          sleep 10
+          html=$(curl -sf -m 20 "$COUNTER_HTTP/")
+          echo "$html" | grep -q "Website download clicks"
+          body=$(curl -sf -m 20 "$COUNTER_HTTP/counts.json")
+          echo "$body"
+          echo "$body" | grep -q '"mac:hero":'
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST -d '{"platform":"mac","placement":"hero"}' "$COUNTER_HTTP/click")
+          echo "POST /click without valid Origin -> $code"
+          test "$code" = 403
