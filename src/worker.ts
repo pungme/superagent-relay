@@ -195,6 +195,10 @@ interface Attachment {
   clientId?: string
   /** Set once the machine's signature checked out; survives hibernation. */
   authed?: boolean
+  /** Monotonic authentication time, so socket enumeration order never picks the winner. */
+  authenticatedAt?: number
+  /** A close handshake may never finish; this socket must never be adopted again. */
+  replaced?: boolean
   /** The phone's address, for the per-address cap after a rebuild. */
   address?: string
 }
@@ -203,6 +207,7 @@ export class MachineRoom extends DurableObject<Env> {
   private room: Room | null = null
   private machineId = ''
   private quotaLoaded = false
+  private lastAuthenticatedAt = 0
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -263,12 +268,23 @@ export class MachineRoom extends DurableObject<Env> {
     // Sockets that outlived the object (hibernation) re-attach to the fresh
     // Room from their attachments — the machine without a new challenge, since
     // it was recorded as authenticated when it passed the first one.
-    for (const ws of this.ctx.getWebSockets()) {
-      const att = ws.deserializeAttachment() as Attachment | null
+    const sockets = this.ctx.getWebSockets().map((ws) => ({
+      ws, att: ws.deserializeAttachment() as Attachment | null
+    }))
+    const candidates = sockets.filter(({ att }) => att?.role === 'machine' && att.authed && !att.replaced)
+    const authTime = (att: Attachment | null): number =>
+      Number.isFinite(att?.authenticatedAt) ? att!.authenticatedAt! : 0
+    this.lastAuthenticatedAt = Math.max(0, ...candidates.map(({ att }) => authTime(att)))
+    const newest = candidates.filter(({ att }) => authTime(att) === this.lastAuthenticatedAt)
+    // Old attachments have no ordering information. Keep a sole legacy machine,
+    // but require reconnect if several tie rather than randomly reviving a dead one.
+    const winner = newest.length === 1 ? newest[0].ws : null
+    for (const { ws, att } of sockets) {
       if (!att) continue
       if (att.role === 'machine') {
-        if (att.authed) this.room.adoptMachine(wrap(ws))
-        else ws.close(CLOSE.unauthorized, 'auth interrupted, reconnect')
+        if (ws === winner) this.room.adoptMachine(wrap(ws))
+        else if (att.authed || att.replaced) wrap(ws).close(CLOSE.replaced, 'replaced; reconnect')
+        else wrap(ws).close(CLOSE.unauthorized, 'auth interrupted, reconnect')
       } else if (att.clientId) {
         this.room.adoptClient(att.clientId, wrap(ws), att.address)
       }
@@ -345,13 +361,17 @@ export class MachineRoom extends DurableObject<Env> {
     if (!att) return
     if (att.role === 'machine') {
       const sock = wrap(ws)
-      // The attachment, not object identity, says who the machine is: after a
-      // wake the runtime may hand us a different JS object for the same socket.
-      if (att.authed && !room.isMachine(sock)) room.adoptMachine(sock)
+      // Only ensureRoom selects a surviving machine. A late frame from a
+      // retired socket must not promote it over the authenticated replacement.
+      if (att.replaced || (att.authed && !room.isMachine(sock))) {
+        sock.close(CLOSE.replaced, 'replaced; reconnect')
+        return
+      }
       await room.machineFrame(sock, text, wireBytes)
       // Remember a successful auth on the socket itself, for the next wake.
       if (!att.authed && room.isMachine(sock)) {
-        ws.serializeAttachment({ role: 'machine', authed: true } satisfies Attachment)
+        this.lastAuthenticatedAt = Math.max(Date.now(), this.lastAuthenticatedAt + 1)
+        ws.serializeAttachment({ role: 'machine', authed: true, authenticatedAt: this.lastAuthenticatedAt } satisfies Attachment)
       }
     } else if (att.clientId) room.clientFrame(att.clientId, text, wireBytes)
     this.report(room)
@@ -433,6 +453,12 @@ function wrap(ws: WebSocket): Socket {
         }
       },
       close: (code, reason) => {
+        // Persist revocation BEFORE asking the runtime to close: a dead peer can
+        // remain in getWebSockets() across many hibernations without replying.
+        const att = ws.deserializeAttachment() as Attachment | null
+        if (att?.role === 'machine') {
+          ws.serializeAttachment({ ...att, authed: false, replaced: att.replaced || code === CLOSE.replaced } satisfies Attachment)
+        }
         try {
           ws.close(code, reason)
         } catch {
